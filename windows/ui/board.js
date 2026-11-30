@@ -42,6 +42,7 @@ class Board {
     this.onSelectTab = null; this.onReorderTab = null; this.onTabMenu = null;
     this.onReorder = null; this.onClickRow = null; this.onContextMenu = null;
     this.onStartDrag = null; this.onChange = null;
+    this.initMore();
   }
 
   // 尺寸常量和 Mac 版一样
@@ -132,14 +133,20 @@ class Board {
   naturalListWidth(widths, gaps) { return widths.reduce((a, b) => a + b, 0) + gaps.slice(0, -1).reduce((a, b) => a + b, 0) + this.padX * 2; }
 
   /** 看板应有的大小（点）。宽度在同一份列表下只增不减，数字位数变化时不会抖 */
-  size() {
+  size(withDetail = false) {
+    if (this.page !== 'list') {
+      const w = Math.max(Math.ceil(this.fs * 21), this.stableW.list || 0);
+      return { w, h: this.pageLayout(w).bottom };
+    }
     const { widths, gaps, rowH } = this.layout();
     const sig = this.cfg.stocks.join(',') + `|${this.fs}|${this.cfg.label}`;
     if (sig !== this.stableSig) { this.stableSig = sig; this.stableW = {}; }
     const w = Math.max(this.naturalListWidth(widths, gaps), Math.ceil(this.fs * 21), this.stableW.list || 0);
     this.stableW.list = w;
     this.scrollY = Math.min(this.scrollY, this.maxScroll(rowH));
-    return { w, h: this.listTop + this.listHeight(rowH) + this.padY };
+    let h = this.listTop + this.listHeight(rowH) + this.padY;
+    if (withDetail && this.detail) { const L = this.detailLayout(w); if (L) h = L.bottom; }
+    return { w, h };
   }
 
   // ───────── 画 ─────────
@@ -152,6 +159,8 @@ class Board {
       roundRect(g, 0, 0, w, h, 7);
       g.fillStyle = panelFill(this.cfg.theme); g.fill();
     }
+    this.boardH = h;
+    if (this.page !== 'list') { this.drawPage(g); this.drawDropdown(g, w, h); return; }
     const { widths, gaps, rowH } = this.layout();
     const headMid = this.headerTop + this.headerH / 2;
     // 文字和按钮图标对齐在同一条水平线上（Mac 版的算法：字框的上沿 = 中线 - 字高/2 - 0.5）
@@ -212,13 +221,20 @@ class Board {
       g.lineWidth = 1.2; g.lineCap = 'round'; g.lineJoin = 'round'; g.stroke();
     }
 
+    if (this.detail && this.detailAlpha > 0.01) {
+      g.save(); g.globalAlpha *= this.detailAlpha; this.drawDetail(g, this.detail); g.restore();
+    }
     // 列表区：只画看得见的行，超出的靠滚动
     g.save();
     g.beginPath(); g.rect(0, this.listTop - 1, w, this.listHeight(rowH) + 2); g.clip();
     const rowY = (i) => this.listTop + i * rowH - this.scrollY;
-    if (this.hoverRow != null && this.hoverRow < this.rows.length) {
+    if (this.hoverRow != null && this.hoverRow < this.rows.length && !(this.detail && this.hoverRow === this.selectedRow)) {
       roundRect(g, 3, rowY(this.hoverRow) - 1, w - 6, rowH, 3);
       g.fillStyle = this.ink(0.10); g.fill();
+    }
+    if (this.selectedRow != null && this.detail && this.selectedRow < this.rows.length) {
+      roundRect(g, 3, rowY(this.selectedRow) - 1, w - 6, rowH, 3);
+      g.fillStyle = this.ink(0.18); g.fill();
     }
     // 小窗比列表本身宽时，多出来的空隙放在名称和数值之间：名称贴左，数值贴右
     const extra = Math.max(0, w - this.naturalListWidth(widths, gaps));
@@ -274,7 +290,9 @@ class Board {
     const rowH = this.layout().rowH;
     const bw = Math.max(72, Math.max(...d.options.map((o) => Math.ceil(textWidth(o, this.fs)))) + this.padX * 2 + 2);
     const bh = rowH * d.options.length + 6;
-    let x = Math.min(Math.max(d.anchor.x, 4), w - 4 - bw), y = d.anchor.y;
+    let x = w - 4 - bw, y;
+    if (d.anchor) { x = Math.min(Math.max(d.anchor.x, 4), w - 4 - bw); y = d.anchor.y; }
+    else { y = this.settingDropY(d.row); if (y == null) return null; }
     if (y + bh > h - 3) y = h - 3 - bh;            // 下面放不下就往上顶，始终留在小窗里
     y = Math.max(3, y);
     return { box: { x, y, w: bw, h: bh }, rows: d.options.map((_, i) => ({ x, y: y + 3 + i * rowH, w: bw, h: rowH })) };
@@ -306,7 +324,40 @@ class Board {
       if (i >= 0 && i !== this.dropSel) { this.dropSel = i; this.changed(); }
       return;
     }
-    if (p) { btn = this.buttonAt(p); tab = this.tabAt(p); if (btn == null) row = this.rowAt(p); }
+    if (this.page !== 'list') {
+      let pr = null, nv = null, bk = false, bt = null;
+      if (p) {
+        const L = this.pageLayout();
+        const i = L.rows.findIndex((r) => inRect(p, r));
+        pr = i >= 0 && this.pageRows[i].action ? i : null;
+        const n = L.nav.findIndex((r) => inRect(p, r)); nv = n >= 0 ? n : null;
+        bk = inRect(p, this.backRect);
+        if (inRect(p, this.btnRect(this.btnCount - 1))) bt = this.btnCount - 1;
+        if (this.pageAction && inRect(p, this.btnRect(this.btnCount - 2))) bt = this.btnCount - 2;
+      }
+      if (pr !== this.hoverPRow || nv !== this.hoverNav || bk !== this.hoverBack || bt !== this.hoverBtn) { this.hoverPRow = pr; this.hoverNav = nv; this.hoverBack = bk; this.hoverBtn = bt; this.changed(); }
+      return;
+    }
+    let slot = null, tip = null, tog = false;
+    if (p) {
+      btn = this.buttonAt(p); tab = this.tabAt(p); if (btn == null) row = this.rowAt(p);
+      const d = this.detail, L = this.detailLayout();
+      if (L && d) {
+        const A = L.all, rr = this.resetRect;
+        if (inRect(p, A) && d.spark.length && !(rr && inRect(p, rr))) {
+          const [lo, hi] = this.visibleRange(d);
+          const v = Math.round(lo + (p.x - A.x) / A.w * (hi - lo));
+          if (v >= 0 && v < d.spark.length) slot = v;
+        }
+        const st = L.stats.find((s) => inRect(p, s.rect));
+        if (st) tip = gloss(st.stat.id);
+        else if (L.range && inRect(p, L.range)) tip = gloss('#range');
+        else if (L.flow && inRect(p, L.flow)) tip = gloss('#flow');
+        tog = !!(L.toggle && inRect(p, L.toggle));
+      }
+    }
+    if (tip !== this.hint || tog !== this.hoverToggle || slot !== this.hoverSlot) { this.hint = tip; this.hoverToggle = tog; this.hoverSlot = slot; this.changed(); }
+    if (row !== this.hoverRow) this.onHoverRow && this.onHoverRow(row);
     if (row !== this.hoverRow) {     // 换了一行：全名提示先收起，在新的一行停 0.6 秒再出
       clearTimeout(this.tipTimer); this.tipReady = false;
       if (row != null) this.tipTimer = setTimeout(() => { this.tipReady = true; this.changed(); }, 600);
@@ -318,7 +369,7 @@ class Board {
 
   mouseDown(p) {
     this.downAt = p; this.dragging = false;
-    const listing = this.dropdown == null;
+    const listing = this.dropdown == null && this.page === 'list';
     this.dragFrom = listing ? this.rowAt(p) : null; this.dragTo = null;
     this.tabDragFrom = listing ? this.tabAt(p) : null; this.tabDragTo = null;
   }
@@ -341,7 +392,7 @@ class Board {
     }
     if (!this.dragging) { this.dragging = true; this.downAt = null; this.onStartDrag && this.onStartDrag(); }
   }
-  mouseUp(p) {
+  mouseUp(p, clickCount = 1) {
     const down = this.downAt;
     this.downAt = null;
     if (this.dragFrom != null && this.dragTo != null && this.dragging) {
@@ -366,21 +417,55 @@ class Board {
       if (i >= 0) d.pick(i);
       return;
     }
+    if (this.page !== 'list') {
+      if (p.y < this.listTop) {
+        if (this.pageAction && inRect(p, this.btnRect(this.btnCount - 2))) this.pageAction.action();
+        else if (inRect(p, this.btnRect(this.btnCount - 1))) this.onCollapse && this.onCollapse();
+        else if (inRect(p, this.backRect)) this.onBack && this.onBack();
+        return;
+      }
+      const L = this.pageLayout();
+      const n = L.nav.findIndex((r) => inRect(p, r));
+      if (n >= 0) { this.pageNav[n][1](); return; }
+      const i = L.rows.findIndex((r) => inRect(p, r));
+      if (i >= 0 && this.pageRows[i].action) this.pageRows[i].action();
+      return;
+    }
     const b = this.buttonAt(p);
     if (b != null) { [this.onAdd, this.onMenu, this.onCollapse, this.onQuit][b]?.(); return; }
     const t = this.tabAt(p);
     if (t != null) { if (t !== this.tabIndex) this.onSelectTab && this.onSelectTab(t); return; }
     if (p.y < this.listTop) return;                   // 标题条空白处：只用来拖动
+    const L = this.detailLayout();
+    if (L) {
+      const A = L.all;
+      if (p.x >= A.x && p.x < A.x + A.w && p.y >= A.y - 3 && p.y < A.y + A.h + 3) {
+        if (this.zoom && this.resetRect && inRect(p, this.resetRect)) this.resetZoom();
+        else if (clickCount === 2) this.toggleZoom(p);
+        return;
+      }
+      if (L.toggle && inRect(p, L.toggle)) { this.onToggleMore && this.onToggleMore(); return; }
+    }
     const i = this.rowAt(p);
-    if (i != null) this.onClickRow && this.onClickRow(i);
+    if (i != null) { if (clickCount >= 2) return; this.onClickRow && this.onClickRow(i); }      // 双击不当成「开了又关」
   }
   rightClick(p) {
     if (this.dropdown) { this.dropdown = null; this.changed(); return; }
+    if (this.page !== 'list') { this.onBack && this.onBack(); return; }
     const t = this.tabAt(p);
     if (t != null) { this.onTabMenu && this.onTabMenu(t, p); return; }
     this.onContextMenu && this.onContextMenu(this.rowAt(p), p);
   }
-  wheel(dy) {
+  /** 滚轮：在列表上翻看更多股票；在走势图上缩放（上滚放大）、横着滚平移；按着 Ctrl 滚（触控板双指捏合）也是缩放 */
+  wheel(dy, p, dx = 0, pinch = false) {
+    if (this.page !== 'list') return false;
+    if (p && this.onChart(p) && this.detail) {
+      if (pinch || Math.abs(dy) >= Math.abs(dx)) this.zoomBy(Math.exp(dy * (pinch ? 0.01 : 0.002)), p.x);
+      else { const [lo, hi] = this.visibleRange(this.detail); this.panBy(dx / this.chartGeometry().w * (hi - lo)); }
+      this.hover(p);
+      return true;
+    }
+    if (p && !inRect(p, this.listRect())) return false;
     const rowH = this.layout().rowH, ms = this.maxScroll(rowH);
     if (ms <= 0) return false;
     const y = Math.min(Math.max(this.scrollY + dy, 0), ms);

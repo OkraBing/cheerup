@@ -347,6 +347,9 @@ fn shell_info(app: AppHandle) -> Info {
 
 pub fn set_shown(app: &AppHandle, show: bool) {
     let Some(win) = main_window(app) else { return };
+    if !show {
+        shell::release_keyboard(&win);
+    }
     app.state::<Shell>().shown.store(show, Ordering::SeqCst);
     shell::show_window(&win, show);
     let _ = app.emit("shown", show);
@@ -371,6 +374,14 @@ fn bubble_keys(app: AppHandle, on: bool) {
         } else if gs.is_registered(k) {
             let _ = gs.unregister(k);
         }
+    }
+}
+
+/// 详情展开、翻到搜索或设置页时借键盘；回到普通列表时还回去（和 Mac 版一样）
+#[tauri::command]
+fn keyboard(app: AppHandle, on: bool) {
+    if let Some(win) = main_window(&app) {
+        if on { shell::take_keyboard(&win) } else { shell::release_keyboard(&win) }
     }
 }
 
@@ -472,7 +483,12 @@ fn main() {
             if std::env::var_os("CHEERUP_SMOKE").is_some() {
                 let h = handle.clone();
                 std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_secs(6));
+                    std::thread::sleep(Duration::from_secs(5));
+                    // 让网页把自己的状态写进 state.json 的 smoke 一项，方便自查
+                    if let Some(w) = main_window(&h) {
+                        let _ = w.eval("Host.invoke('store_set',{key:'smoke',value:{page:App.board.page,mini:App.mini,target:App.target,win:App.win,shown:App.shown,cheer:App.cheerRunning}})");
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
                     let sh = h.state::<Shell>();
                     println!(
                         "smoke: shown={} hotkey_ok={} want={:?} anchor={:?}",
@@ -504,6 +520,7 @@ fn main() {
             shell_info,
             show_ready,
             bubble_keys,
+            keyboard,
             hide_window,
             quit
         ])

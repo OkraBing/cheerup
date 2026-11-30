@@ -264,6 +264,215 @@ function tabOf(raw) {
 }
 function tabNames() { return { a: T('A股', 'CN'), hk: T('港股', 'HK'), us: T('美股', 'US') }; }
 
+
+// ───────── 分时走势 ─────────
+
+/** 东方财富的证券编号：沪市 1.xxxxxx，深市 / 北交所 0.xxxxxx，港股 116.xxxxx，美股按交易所 105 / 106 / 107 */
+function eastmoneySecid(key, market, code) {
+  switch (market) {
+    case 'cmdty': return null;
+    case 'aStock': case 'aIndex': return (key.startsWith('sh') ? '1.' : '0.') + key.slice(2);
+    case 'hk': { const c = key.slice(4); return /^[0-9]+$/.test(c) ? '116.' + c : null; }
+    default: {
+      const parts = code.split('.');
+      if (parts.length !== 2 || !parts[0]) return null;
+      const ex = { OQ: '105', N: '106', AM: '107', A: '107' }[parts[1]];
+      return ex ? ex + '.' + parts[0] : null;
+    }
+  }
+}
+
+/** 解析东方财富分时：每行「2026-11-25 09:30,价格,这一分钟的量,这一分钟的额,均价」 */
+function parseEastmoneyMinutes(text) {
+  const m = { prices: [], vols: [], times: [], avg: [] };
+  let root; try { root = JSON.parse(text); } catch (e) { return m; }
+  const lines = root && root.data && root.data.trends;
+  if (!Array.isArray(lines)) return m;
+  let avgOK = true;
+  for (const l of lines) {
+    const p = String(l).split(',');
+    const price = num(p[1]);
+    if (p.length < 3 || !(price > 0) || p[0].length < 16) continue;
+    m.prices.push(price); m.vols.push(Math.max(0, num(p[2]) || 0));
+    m.times.push(p[0].slice(-5).replace(':', ''));
+    const a = num(p[4]);
+    if (avgOK && p.length > 4 && a > 0 && Math.abs(a / price - 1) < 0.2) m.avg.push(a); else avgOK = false;
+  }
+  if (!avgOK || m.avg.length !== m.prices.length) m.avg = [];
+  return m;
+}
+
+/** 解析腾讯分时。每行是「时间 价格 累计成交量 [累计成交额]」；美股没有成交额，所以没有均价线 */
+function parseMinutes(text, code, market) {
+  const m = { prices: [], vols: [], times: [], avg: [] };
+  let root; try { root = JSON.parse(text); } catch (e) { return m; }
+  const d = root && root.data && root.data[code];
+  const lines = d && d.data && d.data.data;
+  if (!Array.isArray(lines)) return m;
+  const unit = market === 'aStock' ? 100 : 1;       // A 股成交量单位是手（100 股），港股是股
+  let lastCum = 0, avgOK = market === 'aStock' || market === 'hk';
+  for (const l of lines) {
+    const p = String(l).split(' ').filter((x) => x !== '');
+    const price = num(p[1]);
+    if (p.length <= 2 || !(price > 0)) continue;
+    const cum = num(p[2]) ?? lastCum;
+    m.prices.push(price); m.vols.push(Math.max(0, cum - lastCum)); m.times.push(p[0]);
+    lastCum = cum;
+    const amt = num(p[3]);
+    if (avgOK && p.length > 3 && amt != null && cum > 0) {
+      const a = amt / (cum * unit);
+      if (Math.abs(a / price - 1) < 0.2) m.avg.push(a); else avgOK = false;     // 算出来离谱（比如指数）就不画均价线
+    } else avgOK = false;
+  }
+  if (!avgOK || m.avg.length !== m.prices.length) m.avg = [];
+  return m;
+}
+
+/** 三个市场的常规交易时段（当地时间的分钟数，含首尾） */
+function marketSessions(m) {
+  switch (m) {
+    case 'aStock': case 'aIndex': return [[570, 690], [780, 900]];
+    case 'hk': return [[570, 720], [780, 960]];
+    case 'us': return [[570, 960]];
+    default: return [[0, 1439]];
+  }
+}
+function marketCurrency(m) { return m === 'hk' ? T('港元', 'HKD') : (m === 'us' || m === 'cmdty' ? T('美元', 'USD') : ''); }
+
+/** 鼠标指到哪个指标，标题行就显示它的一句解释 */
+function gloss(id) {
+  switch (id) {
+    case 'open': return T('今天的开盘价', "Today's opening price");
+    case 'prev': return T('昨天的收盘价，涨跌幅按它算', "Yesterday's close. Change is measured from it");
+    case 'amount': return T('今天成交的总金额', 'Total value traded today');
+    case 'turnover': return T('今天成交的股数占流通股的比例', 'Share of the float traded today');
+    case '#range': return T('横线是今天最低到最高，色块是开盘到现价', "Line: today's low to high. Block: open to now");
+    case '#flow': return T('主动买入和主动卖出各占多少', 'Buyer-initiated vs seller-initiated volume');
+    default: return null;
+  }
+}
+
+// ───────── 搜索 ─────────
+
+/** 把敲进搜索框的东西整理成接口能认的关键词。返回 null 表示没有可搜的内容 */
+function cleanQuery(raw) {
+  // 全角转半角
+  let t = raw.replace(/[！-～]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xFEE0)).replace(/　/g, ' ').trim();
+  t = Array.from(t).filter((c) => /[\p{L}\p{N}]/u.test(c) || c === '.' || c === ' ' || c === '*').join('');
+  const hasCJK = Array.from(t).some((c) => c.codePointAt(0) >= 0x2E80);
+  t = hasCJK ? t.replace(/ /g, '') : t.split(' ').filter(Boolean).join(' ');
+  t = Array.from(t).slice(0, 24).join('');
+  if (!t) return null;
+  const lower = t.toLowerCase();
+  for (const m of ['sh', 'sz', 'bj', 'hk']) {
+    if (!lower.startsWith(m)) continue;
+    const rest = t.slice(2);
+    const digits = rest !== '' && /^[0-9]+$/.test(rest);
+    if (digits || (m === 'hk' && rest.length >= 2 && rest === rest.toUpperCase() && /^[A-Za-z]+$/.test(rest))) return { q: rest, market: m };
+  }
+  if (t.startsWith('us') && t.length > 2) {          // 只认「us」小写 + 后面全大写（usAAPL、us.IXIC）
+    const rest = t.slice(2);
+    if (rest === rest.toUpperCase() && /[A-Za-z]/.test(rest)) return { q: rest.startsWith('.') ? rest.slice(1) : rest, market: 'us' };
+  }
+  return { q: t, market: null };
+}
+
+/** 解析搜索接口：v_hint="sh~600519~贵州茅台~gzmt~GP-A^hk~00700~…"，只留能看行情的，按和关键词的贴近程度排序 */
+function parseSearch(text, query = '', market = null) {
+  const a = text.indexOf('"'), b = text.lastIndexOf('"');
+  if (a < 0 || b <= a) return [];
+  const out = [];
+  const marketName = { sh: T('沪', 'SH'), sz: T('深', 'SZ'), bj: T('北', 'BJ'), hk: T('港股', 'HK'), us: T('美股', 'US') };
+  const q = query.toLowerCase();
+  text.slice(a + 1, b).split('^').forEach((item, n) => {
+    const f = item.split('~');
+    const mk = marketName[f[0]];
+    if (f.length < 3 || !mk) return;
+    if (market && market !== f[0]) return;
+    const type = f.length > 4 ? f[4] : '';
+    if (type === 'QZ') return;                            // 权证 / 牛熊证
+    let name = f[2];
+    try { name = JSON.parse('"' + f[2].replace(/"/g, '') + '"'); } catch (e) { /* 留原样 */ }
+    if (f[0] === 'hk' && f[1].length === 5 && f[1].startsWith('8') && name.toLowerCase().endsWith('r')) return;     // 港股人民币柜台
+    if (name === name.toLowerCase() && /[A-Za-z]/.test(name)) {
+      name = /^[\x00-\x7f]+$/.test(name) ? name.replace(/\b[a-z]/g, (c) => c.toUpperCase()) : name.toUpperCase();
+    }
+    let code, short;
+    switch (f[0]) {
+      case 'hk': code = 'hk' + f[1]; short = f[1].toUpperCase(); break;
+      case 'us': {
+        const parts = f[1].split('.');
+        if (parts.length > 1) parts.pop();               // 去掉交易所后缀：aapl.oq → AAPL
+        short = parts.join('.').toUpperCase();
+        if (type === 'ZS') short = '.' + short;
+        code = 'us' + short; break;
+      }
+      default: code = apiSymbol(f[1]) === f[0] + f[1] ? f[1] : f[0] + f[1]; short = f[1];
+    }
+    if (!isValidCode(code)) return;
+    const tag = type === 'ZS' ? T('指数', 'Index') : (type.includes('ETF') ? 'ETF' : (type.includes('LOF') ? 'LOF' : mk));
+    let score = n * 2;
+    const lname = name.toLowerCase();
+    if (q) {
+      const noLead = (x) => x.replace(/^0+/, '');
+      const digits = /^[0-9]+$/.test(q);
+      if (short.toLowerCase() === q || f[1].toLowerCase() === q || (digits && f[0] === 'hk' && noLead(short) === noLead(q))) score -= 100;
+      const otc = f[0] === 'us' && f[1].endsWith('.ps');
+      if (lname === q && !otc) score -= 90; else if (lname.startsWith(q)) score -= 10;
+      if (type === 'ZS' && lname !== q) score += 3;
+    }
+    if (type.includes('ETF') || type.includes('LOF') || type === 'FJ') score += 14;
+    if (f[0] === 'us' && f[1].endsWith('.ps')) score += 30;
+    if (['做多', '做空', '倍', '期权', 'etf', 'c/wts', 'unit', 'warrant'].some((w) => lname.includes(w))) score += 24;
+    out.push({ hit: { code, name, shortCode: short, market: mk, tag }, score });
+  });
+  const seen = new Set();
+  return out.sort((x, y) => x.score - y.score).map((x) => x.hit).filter((h) => { const k = apiSymbol(h.code); if (seen.has(k)) return false; seen.add(k); return true; });
+}
+
+/** 常用的大盘指数。搜索接口对「恒生」「纳指」这类口头叫法经常搜不到指数本身，这里直接认 */
+const commonIndexes = [
+  [['上证', '沪指', '大盘', 'sse', 'shanghai'], 'sh000001', '上证指数', 'SSE Composite', '000001'],
+  [['深证', '深成', 'szse', 'shenzhen'], 'sz399001', '深证成指', 'SZSE Component', '399001'],
+  [['创业板', 'chinext'], 'sz399006', '创业板指', 'ChiNext', '399006'],
+  [['科创', 'star50', 'star 50'], 'sh000688', '科创50', 'STAR 50', '000688'],
+  [['沪深300', 'csi300', 'csi 300'], 'sh000300', '沪深300', 'CSI 300', '000300'],
+  [['恒生', '恒指', 'hang seng', 'hangseng', 'hsi'], 'hkHSI', '恒生指数', 'Hang Seng', 'HSI'],
+  [['恒生科技', '恒科', 'hstech', 'hang seng tech'], 'hkHSTECH', '恒生科技指数', 'Hang Seng Tech', 'HSTECH'],
+  [['纳斯达克', '纳指', 'nasdaq', 'ixic'], 'us.IXIC', '纳斯达克', 'Nasdaq Composite', '.IXIC'],
+  [['道琼斯', '道指', 'dow', 'dji'], 'us.DJI', '道琼斯', 'Dow Jones', '.DJI'],
+  [['标普', 's&p', 'sp500', 'sp 500', 'spx', 'inx'], 'us.INX', '标普500', 'S&P 500', '.INX'],
+];
+/** 黄金、白银、原油这类商品。搜索接口搜不到它们，这里直接认常见的叫法 */
+const commonCommodities = [
+  [['黄金', '金价', '伦敦金', '现货黄金', '国际金价', 'gold', 'xau'], 'hf_XAU', '伦敦金', 'Gold (spot)', 'XAU'],
+  [['黄金', '金价', '纽约黄金', 'comex', '黄金期货', 'gold', 'gc'], 'hf_GC', '纽约黄金', 'Gold futures', 'GC'],
+  [['白银', '银价', '伦敦银', '现货白银', 'silver', 'xag'], 'hf_XAG', '伦敦银', 'Silver (spot)', 'XAG'],
+  [['原油', '油价', '纽约原油', 'wti', 'oil', 'crude'], 'hf_CL', '纽约原油', 'Crude oil (WTI)', 'CL'],
+  [['铜', '铜价', '美铜', 'copper'], 'hf_HG', '美铜', 'Copper', 'HG'],
+];
+function indexHits(raw, market) {
+  const q = raw.toLowerCase().trim();
+  if (Array.from(q).length < 2) return [];
+  const match = (keys) => keys.some((k) => k.startsWith(q) || q.startsWith(k));
+  const idx = commonIndexes.filter(([keys, code]) => match(keys) && (!market || code.startsWith(market)))
+    .map(([, code, zh, en, short]) => ({ code, name: T(zh, en), shortCode: short, market: '', tag: T('指数', 'Index') }));
+  const cm = market ? [] : commonCommodities.filter(([keys]) => match(keys))
+    .map(([, code, zh, en, short]) => ({ code, name: T(zh, en), shortCode: short, market: '', tag: T('国际行情', 'Global price') }));
+  return idx.concat(cm);
+}
+/** 看起来像一个代码（不是名称）的输入，可能对应哪些行情代码 */
+function codeCandidates(q) {
+  const t = q.replace(/ /g, '');
+  if (/^[0-9]+$/.test(t)) {
+    if (t.length === 6) return ['sh' + t, 'sz' + t, 'bj' + t];
+    if (t.length >= 1 && t.length <= 5) return ['r_hk' + t.padStart(5, '0')];
+    return [];
+  }
+  if (t.length <= 6 && /^[A-Za-z.]+$/.test(t) && /[A-Za-z]/.test(t)) return ['us' + t.toUpperCase()];
+  return [];
+}
+
 if (typeof module !== 'undefined') {
-  module.exports = { T, setLang: (l) => { lang = l; }, defaultConfig, decodeConfig, encodeConfig, isValidCode, apiSymbol, Market, zoneClock, parseStamp, parseQuotes, fmt, fmtP, referencePrice, tabOf };
+  module.exports = { T, setLang: (l) => { lang = l; }, defaultConfig, decodeConfig, encodeConfig, isValidCode, apiSymbol, Market, zoneClock, parseStamp, parseQuotes, fmt, fmtP, referencePrice, tabOf, cleanQuery, parseSearch, parseMinutes, parseEastmoneyMinutes, indexHits, codeCandidates, eastmoneySecid };
 }

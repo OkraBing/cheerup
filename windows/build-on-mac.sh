@@ -15,6 +15,8 @@ mkdir -p "$WORK"
 rsync -a --delete --exclude target --exclude gen "$HERE/src-tauri" "$HERE/ui" "$WORK/"
 
 cd "$WORK/src-tauri"
+# 只改了网页文件时 cargo 不一定会重新打包它们：碰一下 main.rs，保证打进程序的一定是最新的页面
+touch src/main.rs
 export CARGO_TARGET_DIR="$WORK/target"
 export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
 export RUSTFLAGS="--remap-path-prefix=$HOME/.cargo/registry/src=crates --remap-path-prefix=$HOME/.rustup=rustup --remap-path-prefix=$WORK=cheerup"

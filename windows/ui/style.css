@@ -3,3 +3,7 @@ html, body { margin: 0; height: 100%; background: transparent; overflow: hidden;
 body { user-select: none; -webkit-user-select: none; cursor: default; }
 /* 画布钉在左上角，大小由 app.js 按要画的东西设；窗口跟着它变 */
 #stage { position: fixed; left: 0; top: 0; display: block; transition: opacity 0.12s; touch-action: none; }
+/* 「添加」页的输入框：没有框、没有底色，盖在看板画出来的搜索行上 */
+#search { position: fixed; display: none; border: 0; outline: 0; background: transparent; padding: 0; margin: 0;
+  font-family: "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", -apple-system, "PingFang SC", sans-serif; user-select: text; -webkit-user-select: text; }
+#search::placeholder { color: var(--ph); }

@@ -13,8 +13,16 @@ mod imp {
     use windows::Win32::UI::WindowsAndMessaging::{
         GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, SetWindowLongPtrW, SetWindowPos, ShowWindow,
         GWL_EXSTYLE, HWND_TOPMOST, SM_SWAPBUTTON, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
-        SW_SHOWNOACTIVATE, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+        SW_SHOWNOACTIVATE, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+        GetForegroundWindow, IsWindow, SetForegroundWindow,
     };
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Mutex;
+
+    /// 小窗现在是不是借着键盘（详情、搜索、设置页要用 ↑↓、回车、打字）
+    static KEYBOARD: AtomicBool = AtomicBool::new(false);
+    /// 借键盘之前，用户正在用的是哪个窗口；还键盘时还给它
+    static PREV: Mutex<isize> = Mutex::new(0);
 
     use crate::Shell;
 
@@ -32,6 +40,12 @@ mod imp {
             let mut want = (cur | WS_EX_TOOLWINDOW.0 as isize) & !(WS_EX_APPWINDOW.0 as isize) & !pass;
             if through {
                 want |= pass;
+            }
+            // 平时点它不抢焦点；借键盘的时候才允许它成为前台窗口
+            if KEYBOARD.load(Ordering::SeqCst) {
+                want &= !(WS_EX_NOACTIVATE.0 as isize);
+            } else {
+                want |= WS_EX_NOACTIVATE.0 as isize;
             }
             if want != cur {
                 SetWindowLongPtrW(h, GWL_EXSTYLE, want);
@@ -54,6 +68,37 @@ mod imp {
                 let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             } else {
                 let _ = ShowWindow(h, SW_HIDE);
+            }
+        }
+    }
+
+    /// 借键盘：记下用户正在用的窗口，让小窗成为前台（只在用户刚点过小窗时调用，系统允许）
+    pub fn take_keyboard(win: &WebviewWindow) {
+        let Some(h) = hwnd(win) else { return };
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg != h && !fg.is_invalid() {
+                *PREV.lock().unwrap() = fg.0 as isize;
+            }
+            KEYBOARD.store(true, Ordering::SeqCst);
+            apply_ex_style(h, false);
+            let _ = SetForegroundWindow(h);
+        }
+        let _ = win.set_focus();
+    }
+
+    /// 还键盘：不再接受焦点，前台还给原来的窗口
+    pub fn release_keyboard(win: &WebviewWindow) {
+        let Some(h) = hwnd(win) else { return };
+        if !KEYBOARD.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        unsafe {
+            apply_ex_style(h, false);
+            let prev = std::mem::take(&mut *PREV.lock().unwrap());
+            let p = HWND(prev as *mut core::ffi::c_void);
+            if prev != 0 && GetForegroundWindow() == h && IsWindow(Some(p)).as_bool() {
+                let _ = SetForegroundWindow(p);
             }
         }
     }
@@ -188,6 +233,10 @@ mod imp {
     pub fn show_window(win: &WebviewWindow, show: bool) {
         let _ = if show { win.show() } else { win.hide() };
     }
+    pub fn take_keyboard(win: &WebviewWindow) {
+        let _ = win.set_focus();
+    }
+    pub fn release_keyboard(_win: &WebviewWindow) {}
     pub fn set_bounds(win: &WebviewWindow, x: i32, y: i32, w: i32, h: i32) {
         let _ = win.set_size(PhysicalSize::new(w as u32, h as u32));
         let _ = win.set_position(PhysicalPosition::new(x, y));
@@ -209,6 +258,12 @@ pub fn set_bounds(win: &WebviewWindow, x: i32, y: i32, w: i32, h: i32) {
 }
 pub fn cursor_offset(win: &WebviewWindow) -> Option<(i32, i32)> {
     imp::cursor_offset(win)
+}
+pub fn take_keyboard(win: &WebviewWindow) {
+    imp::take_keyboard(win)
+}
+pub fn release_keyboard(win: &WebviewWindow) {
+    imp::release_keyboard(win)
 }
 pub fn spawn_watcher(app: AppHandle) {
     imp::spawn_watcher(app)

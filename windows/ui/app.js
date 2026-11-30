@@ -36,6 +36,7 @@ const App = {
   target: { w: 0, h: 0 },    // 该有多大
   anim: null,                // 正在过渡：{ from:{w,h}, to:{w,h}, start, dur }
   cur: { w: 0, h: 0 },       // 过渡中这一刻的大小
+  alphaTarget: 0,
   folding: false,            // 看板正在收成拉拉队脚下那块板
   foldE: 0,
   lastFrameKey: '', lastRects: '',
@@ -66,6 +67,12 @@ const App = {
   wobble: new Wobble(),
   lastOrigin: null, lastOriginAt: 0, lastMovedAt: 0, dragVX: 0, dragVY: 0,
   cheerRunning: false, lastTick: 0, bubbleKeysOn: false,
+
+  // 详情
+  selected: null,            // 当前展开详情的那只（配置里的原始写法）
+  minutes: {}, minuteVols: {}, minuteTimes: {}, minuteAvg: {}, minuteFetchedAt: {}, blockedUntil: {},
+  detailMore: false, autoCloseTimer: null, closing: false, lastDetailKey: null, selectedDetail: false,
+  hoverFetch: null, keyboardOn: false, searchInput: null,
 
   get modeCheer() { return this.manual != null ? this.manual : this.marketLive; },
   get resting0() { return !this.modeCheer; },
@@ -108,7 +115,9 @@ const App = {
     const st = (await Host.invoke('store_get')) || {};
     this.tab = typeof st.tab === 'string' ? st.tab : 'a';
     this.mini = st.mini === true;
-    if (st.away === true) this.awayState = 2;        // 上次退出时它是藏着的：这次还是只有花球
+    this.detailMore = st.detailMore === true;
+    if (st.away === true) this.awayState = 2;
+    this.searchInput = document.getElementById('search');        // 上次退出时它是藏着的：这次还是只有花球
     const file = await Host.invoke('config_read');
     this.applyConfigText(file && file.text, file && file.mtime);
     this.mascot.cfg = { ...this.cfg };
@@ -121,6 +130,10 @@ const App = {
     this.render();
     this.refresh();
     this.updateCheer();
+    if (file && file.created && !st.onboarded) {        // 第一次用：先走一遍引导，选的替换掉示例列表
+      this.guideReplaces = true;
+      setTimeout(() => this.showOnboarding(), 600);
+    }
     requestAnimationFrame((t) => this.frame(t));
   },
 
@@ -195,6 +208,110 @@ const App = {
     if (ok) { this.everLoaded = true; this.lastOK = new Date(); }
     Object.assign(this.quotes, parsed);
     this.render();
+    if (this.selected) this.fetchMinutes(this.selected, false);
+  },
+
+  /** 拉某只的分时走势，同一只最多 30 秒拉一次。主源是腾讯（三个地址），被拦截或失败时换东方财富 */
+  async fetchMinutes(raw, force) {
+    if (!isValidCode(raw)) return;
+    const key = apiSymbol(raw);
+    if (!force && this.minuteFetchedAt[key] && Date.now() - this.minuteFetchedAt[key] < 30e3) return;
+    const q = this.quotes[key];
+    if (!q) return;
+    const mk = Market.of(key, q.f[61] || '');
+    this.minuteFetchedAt[key] = Date.now();
+    const finish = (m) => {
+      // 失败时保留旧数据；从没拿到过就记成空，界面显示「走势没取到」
+      if (m && m.prices.length) { this.minutes[key] = m.prices; this.minuteVols[key] = m.vols; this.minuteTimes[key] = m.times; this.minuteAvg[key] = m.avg; }
+      else if (!this.minutes[key]) { this.minutes[key] = []; this.minuteFetchedAt[key] = Date.now() - 18e3; }
+      if (this.selected && apiSymbol(this.selected) === key) this.render();
+    };
+    if (mk === 'cmdty') { this.minutes[key] = []; if (this.selected && apiSymbol(this.selected) === key) this.render(); return; }
+    const get = async (url) => { try { return await Host.invoke('http_get', { url }); } catch (e) { return null; } };
+    let path = 'appstock/app/minute/query', code = key;
+    if (mk === 'hk') { path = 'appstock/app/hkMinute/query'; code = key.slice(2); }
+    if (mk === 'us') { path = 'appstock/app/UsMinute/query'; code = 'us' + q.code; }
+    // 同一份数据有三个地址。挨个试，哪个被拦了就十分钟内跳过它
+    for (const base of ['https://web.ifzq.gtimg.cn/', 'https://ifzq.gtimg.cn/', 'https://proxy.finance.qq.com/ifzqgtimg/']) {
+      const tag = base + path;
+      if (this.blockedUntil[tag] && Date.now() < this.blockedUntil[tag]) continue;
+      const text = await get(tag + '?code=' + encodeURIComponent(code));
+      const m = text ? parseMinutes(text, code, mk) : null;
+      if (m && m.prices.length) { finish(m); return; }
+      this.blockedUntil[tag] = Date.now() + 600e3;
+    }
+    const secid = eastmoneySecid(key, mk, q.code);
+    if (!secid) { finish(null); return; }
+    const text = await get(`https://push2his.eastmoney.com/api/qt/stock/trends2/get?secid=${secid}&fields1=f1,f2,f3&fields2=f51,f53,f56,f57,f58&ndays=1&iscr=0`);
+    finish(text ? parseEastmoneyMinutes(text) : null);
+  },
+
+  buildDetail(raw, rawQ) {
+    const key = apiSymbol(raw), q = this.inGrams(rawQ, key);       // 金价这一行按国内的口径显示
+    const mk = Market.of(key, q.f[61] || '');
+    const yi = (v) => {      // 单位：亿
+      if (!(v > 0)) return null;
+      if (lang === 'en') { const b = v / 10; return b >= 1000 ? (b / 1000).toFixed(2) + 'T' : (b >= 1 ? (b >= 100 ? b.toFixed(0) : b.toFixed(2)) + 'B' : (b * 1000).toFixed(0) + 'M'); }
+      return v >= 10000 ? (v / 10000).toFixed(2) + '万亿' : (v >= 100 ? v.toFixed(0) : v.toFixed(2)) + '亿';
+    };
+    const plain = (i, suffix = '') => { const v = num(q.f[i]); return v == null || v === 0 ? null : v.toFixed(2) + suffix; };
+    const price = (v) => (v > 0 ? fmt(v) : null);
+    const core = [];
+    const add = (id, label, value) => { if (value != null) core.push({ id, label, value }); };
+    const isA = mk === 'aStock' || mk === 'aIndex';
+    const a37 = num(q.f[37]), amount = a37 == null ? null : (isA ? a37 / 10000 : a37 / 1e8);      // A 股给的是万元，港美股是元
+    add('open', T('今开', 'Open'), price(q.open)); add('prev', T('昨收', 'Prev'), price(q.prevClose));
+    add('amount', T('成交额', 'Value'), yi(amount)); if (mk !== 'hk' && mk !== 'aIndex') add('turnover', T('换手', 'Turnover'), plain(38, '%'));
+    // 黄金 / 白银 / 原油相关的产品：多一行它跟的那个国际价格和今天的涨跌
+    const ref = mk !== 'cmdty' ? referencePrice(q.name) : null, usd = ref && this.quotes[ref.code];
+    if (ref && usd && usd.live) {
+      const rq = isA ? this.inGrams(usd, ref.code) : usd;      // A 股的黄金产品对照国内的克价；港股、美股的对照美元/盎司
+      const label = rq.unit === '元/克' ? T(ref.zh + '/克', ref.en + ' ¥/g') : (ref.code === 'hf_CL' ? T(ref.zh, ref.en) : T(ref.zh + '/盎司', ref.en + ' $/oz'));
+      if (core.length % 2 === 1) core.push({ id: '', label: '', value: '' });
+      core.push({ id: 'ref', label, value: fmt(rq.price), tint: rq.dir });
+      core.push({ id: 'refpct', label: T('今日', 'Today'), value: fmtSigned(rq.pct, 2) + '%', tint: rq.dir });
+    }
+    let buy = 0, sell = 0;
+    if (mk === 'aStock') { buy = num(q.f[7]) || 0; sell = num(q.f[8]) || 0; }        // 外盘 / 内盘
+    const [stText, stLive] = Market.status(mk, Date.now(), q.stamp);
+    let status = stText;
+    if (mk === 'us') {       // 美股时间是美东时间，白天看到的是上一个交易日的数据，要说清楚
+      if (q.stamp) {
+        const o = zoneParts(q.stamp, 'America/New_York');
+        status += T(' 美东 ', ' ET ') + `${+o.month}-${+o.day} ${String(o.hour).padStart(2, '0')}:${String(o.minute).padStart(2, '0')}`;
+      }
+    } else status += ' ' + q.time;
+    const spark = this.minutes[key];
+    const sessions = marketSessions(mk);
+    const total = sessions.reduce((t, [a, b]) => t + b - a + 1, 0);
+    const notOpen = !stLive && (q.stamp ? Date.now() - q.stamp > 6 * 3600e3 : true);
+    const cur = q.unit ? ' · ' + q.unit : (marketCurrency(mk) ? ' · ' + marketCurrency(mk) : '');
+    return {
+      name: this.displayName(q, key), code: q.code + cur, statusText: status, live: stLive,
+      direction: q.dir, price: q.price, prevClose: q.prevClose, open: q.open, high: q.high, low: q.low,
+      buy, sell, core, more: [],
+      spark: spark || [], avg: [], vols: this.minuteVols[key] || [], times: this.minuteTimes[key] || [],
+      chartNote: spark == null ? T('加载中…', 'Loading…') : (notOpen ? T('还没开盘', 'Not open yet') : (mk === 'cmdty' ? T('这类品种没有走势图', 'No chart for this type') : T('走势没取到', 'Chart unavailable'))),
+      sessions, sparkTotal: total,
+    };
+  },
+
+  /** 详情开着、鼠标又不在小窗上时开始倒计时，到点自动收起；鼠标移回来就取消 */
+  scheduleAutoClose() {
+    clearTimeout(this.autoCloseTimer); this.autoCloseTimer = null;
+    if (!this.selected || this.hovering || this.cfg.detailAutoCloseSeconds <= 0) return;
+    this.autoCloseTimer = setTimeout(() => { if (!this.hovering) { this.selected = null; this.render(); } }, this.cfg.detailAutoCloseSeconds * 1000);
+  },
+
+  /** 详情展开或翻到别的页面时借键盘（↑↓ 换一只 / 换一行、打字）；回到普通列表就把键盘还给原来的窗口 */
+  syncKeyboard() {
+    const need = this.shown && !this.mini && (this.selected != null || this.board.page !== 'list');
+    if (need !== this.keyboardOn) {
+      this.keyboardOn = need;
+      Host.invoke('keyboard', { on: need });
+      if (!need) this.searchInput.blur();
+    }
+    if (need && this.board.page === 'add' && document.activeElement !== this.searchInput) this.searchInput.focus();
   },
 
   statusText() {
@@ -239,6 +356,19 @@ const App = {
 
   render() {
     const list = this.shownList, rows = [];
+    if (this.selected && !list.includes(this.selected)) this.selected = null;
+    let want = false;
+    const sq = this.selected && this.quotes[apiSymbol(this.selected)];
+    if (!this.mini && sq) {
+      this.board.detail = this.buildDetail(this.selected, sq);
+      this.board.selectedRow = list.indexOf(this.selected);
+      want = true; this.closing = false;
+    } else {
+      this.board.selectedRow = null;
+      if (this.board.detail) this.closing = true;       // 内容先留着，等收起动画播完再清
+    }
+    this.selectedDetail = want;
+    this.board.showMore = this.detailMore;
     for (const raw of list) {
       const alias = this.cfg.aliases[raw];
       if (!isValidCode(raw)) {
@@ -275,7 +405,11 @@ const App = {
       } else this.mascot.greenUp = b.greenUp;
     }
     this.mascot.onBoard = !this.mini || this.folding;
-    this.layoutStage();
+    const switched = want && this.lastDetailKey != null && this.lastDetailKey !== this.selected;
+    this.lastDetailKey = want ? this.selected : null;
+    this.layoutStage(false, want ? 1 : 0, switched);
+    this.placeSearch();
+    this.syncKeyboard();
     this.dirty = true;
   },
 
@@ -283,8 +417,8 @@ const App = {
   stageSize() {
     const side = this.mascotSide, s = this.uiScale;
     let w, h;
-    if (this.mini) { w = side; h = side; }
-    else { const bs = this.board.size(); w = Math.ceil(bs.w * s); h = Math.ceil(bs.h * s) + this.stageTop; }
+    if (this.mini) { w = this.cheerStyle ? side : 38; h = w; }
+    else { const bs = this.board.size(this.selectedDetail); w = Math.ceil(bs.w * s); h = Math.ceil(bs.h * s) + this.stageTop; }
     if (this.cheerStyle && this.bubbleOpen) {         // 收起时窗口往左伸出一块放气泡；气泡比拉拉队高的话，往下也多留一点
       w = Math.max(w, side + this.bubbleWidth);
       h = Math.max(h, this.bubble.size().h + 2);
@@ -292,19 +426,22 @@ const App = {
     return { w, h };
   },
 
-  layoutStage(snap = false) {
+  layoutStage(snap = false, alpha = this.selectedDetail ? 1 : 0, dip = false) {
     const to = this.stageSize();
-    const changed = to.w !== this.target.w || to.h !== this.target.h;
+    const changed = to.w !== this.target.w || to.h !== this.target.h || alpha !== this.alphaTarget || dip;
     this.target = to;
     if (changed) {
       const from = this.anim ? { ...this.cur } : { ...this.win };
-      if (snap || !this.shown || !this.readyShown || (from.w === 0 && from.h === 0)) {
-        this.anim = null; this.cur = { ...to };
+      const fromAlpha = dip ? 0.25 : this.board.detailAlpha;      // 切换股票时让详情轻轻淡入
+      this.alphaTarget = alpha;
+      if (snap || !this.shown || !this.readyShown || (from.w === 0 && from.h === 0) || (from.w === to.w && from.h === to.h && !dip && fromAlpha === alpha)) {
+        this.anim = null; this.cur = { ...to }; this.board.detailAlpha = alpha;
         if (this.folding) this.endFold();
+        this.finishClosing();
       } else {
         // 收起、展开慢一点，看得清它怎么变的
         const dur = this.folding ? 0.2 : (this.mini || from.h <= this.mascotSide + 1 ? 0.2 : 0.16);
-        this.anim = { from, to, start: performance.now() / 1000, dur };
+        this.anim = { from, to, start: performance.now() / 1000, dur, fromAlpha, toAlpha: alpha };
       }
     }
     this.applyWindow();
@@ -332,7 +469,8 @@ const App = {
   /** 告诉外壳哪些地方有内容：看板、拉拉队、气泡。其余地方鼠标点穿 */
   updateRects() {
     const W = this.win.w, side = this.mascotSide, top = this.stageTop, rects = [];
-    if (this.mascotVisible || this.mini) rects.push([W - side, 0, side, this.mini ? side : top]);
+    if (this.mini && !this.cheerStyle) rects.push([W - 38, 0, 38, 38]);
+    else if (this.mascotVisible || this.mini) rects.push([W - side, 0, side, this.mini ? side : top]);
     if (!this.mini && !this.folding) { const t = this.target; rects.push([W - t.w, top, t.w, t.h - top]); }
     if (this.bubbleOpen) { const s = this.bubble.size(); rects.push([this.bubble.x, this.bubble.y, s.w, s.h]); }
     const rk = JSON.stringify(rects);
@@ -352,12 +490,36 @@ const App = {
     const m = (x, y) => Math.round(x + (y - x) * e);
     this.cur = { w: m(a.from.w, a.to.w), h: m(a.from.h, a.to.h) };
     if (this.folding) this.foldE = e;
+    this.board.detailAlpha = a.fromAlpha + (a.toAlpha - a.fromAlpha) * e;
     this.dirty = true;
     if (p >= 1) {
       this.anim = null; this.cur = { ...this.target };
       this.endFold();
+      this.finishClosing();
       this.applyWindow();
+      this.placeSearch();
     }
+  },
+  finishClosing() {
+    if (!this.closing) return;
+    this.closing = false; this.board.detail = null; this.dirty = true;
+  },
+  /** 「添加」页的输入框：网页里真的文本框，盖在看板画出来的搜索行上（中文输入法、复制粘贴都能用） */
+  placeSearch() {
+    const el = this.searchInput, b = this.board;
+    if (!el) return;
+    if (b.page !== 'add' || this.mini || this.anim) { el.style.display = 'none'; return; }
+    const L = b.pageLayout(), f = L.field, s = this.uiScale, fs = b.fs;
+    const h = Math.ceil(fs * 1.178) + 3;
+    el.style.display = 'block';
+    el.style.left = (this.win.w - this.cur.w + (f.x + 13) * s) + 'px';
+    el.style.top = (this.stageTop + (f.y + (f.h - h) / 2 + 0.5) * s) + 'px';
+    el.style.width = ((f.w - 14) * s) + 'px';
+    el.style.height = (h * s) + 'px';
+    el.style.fontSize = (fs * s) + 'px';
+    el.style.color = b.ink();
+    el.placeholder = T('名称、拼音首字母或代码', 'Name or ticker');
+    el.style.setProperty('--ph', b.ink(0.35));
   },
 
   /** 收起的那一小段播完：面板藏起来，脚下换回拉拉队自己的那块板 */
@@ -378,7 +540,8 @@ const App = {
     const side = this.mascotSide, top = this.stageTop, s = this.uiScale, cur = this.cur;
     g.save();
     g.beginPath(); g.rect(W - cur.w, 0, cur.w, cur.h); g.clip();        // 过渡中：按右上角裁出这一刻的大小
-    if (this.folding) this.drawFold(g);
+    if (this.mini && !this.cheerStyle) { g.save(); g.translate(W - 38, 0); this.board.drawFace(g, 38); g.restore(); }
+    else if (this.folding) this.drawFold(g);
     else if (!this.mini && cur.h > top) {
       g.save();
       g.translate(W - cur.w, top); g.scale(s, s);
@@ -797,6 +960,7 @@ const App = {
     this.bubbleMuted = true;                 // 点它收起、展开之后，鼠标离开前不再冒气泡
     this.mini = !this.mini;
     Host.invoke('store_set', { key: 'mini', value: this.mini });
+    if (this.mini) { this.closePage(); this.selected = null; this.board.detail = null; this.closing = false; }
     this.folding = this.mini && this.cheerStyle && this.shown;      // 收起时播一小段：面板缩成脚下的那块板
     this.foldE = 0;
     this.board.dropdown = null;
@@ -826,6 +990,8 @@ const App = {
     this.tab = ids[i];
     Host.invoke('store_set', { key: 'tab', value: this.tab });
     this.refreshMode();
+    this.selected = null;
+    this.board.detail = null; this.closing = false;      // 换页时详情直接关掉，不播收起动画
     this.render();
     this.refresh();
   },
@@ -836,6 +1002,8 @@ const App = {
     this.applyOpacity();
     this.syncCapture();
     if (!inside) { this.board.hover(null); this.dirty = true; }
+    this.scheduleAutoClose();
+    this.schedulePageClose();
     if (inside && Date.now() - this.lastFetchAt > 1000) this.refresh();
   },
 
@@ -843,6 +1011,7 @@ const App = {
   locate(x, y) {
     const side = this.mascotSide, top = this.stageTop, s = this.uiScale, W = this.win.w;
     if (this.bubbleOpen && this.bubble.contains(x, y)) return { who: 'bubble' };
+    if (this.mini && !this.cheerStyle) return x >= W - 38 && y < 38 ? { who: 'mascot' } : { who: null };
     if (this.mascotVisible && x >= W - side && y >= 0 && y < (this.mini ? side : top) && x < W) return { who: 'mascot' };
     if (this.mini || this.folding) return { who: null };
     const bx = W - this.cur.w;
@@ -853,6 +1022,7 @@ const App = {
 
   /** 在拉拉队那一块上松开（没拖动）：它不在时点花球叫它回来；不然展开 / 收起看板 */
   tapMascot(x, y) {
+    if (!this.cheerStyle) { this.toggleMini(); return; }        // 笑脸：点它展开
     const m = this.mascot, mr = this.mascotRect, p = { x: x - mr.x, y: y - mr.y };
     if (m.isAway || this.awayState === 2) {
       if (this.inRect(p, m.loosePomRect(this.mascotSide))) this.startReturning();
@@ -866,12 +1036,49 @@ const App = {
     const b = this.board, c = this.canvas;
     b.onChange = () => { this.dirty = true; };
     b.onStartDrag = () => Host.invoke('start_drag');
-    b.onAdd = () => this.flash(T('「添加」下一版就有', 'Adding stocks: coming soon'));
-    b.onMenu = () => this.flash(T('「设置」下一版就有', 'Settings: coming soon'));
+    b.onAdd = () => this.addStock();
+    b.onMenu = () => this.openMenu();
+    b.onBack = () => this.closePage();
+    b.onToggleMore = () => { this.detailMore = !this.detailMore; Host.invoke('store_set', { key: 'detailMore', value: this.detailMore }); this.render(); };
+    b.onRemove = async () => {
+      const raw = this.selected;
+      if (!raw) return;
+      const q = this.quotes[apiSymbol(raw)], name = this.cfg.aliases[raw] || (q ? this.displayName(q, apiSymbol(raw)) : raw);
+      this.selected = null;
+      if (await this.mutateStocks((all) => { for (let k = all.length - 1; k >= 0; k--) if (all[k] === raw) all.splice(k, 1); })) this.flash(T(`已移除「${name}」`, `Removed ${name}`));
+      else this.flash(T('配置文件有误，没保存', 'Config file error. Not saved'));
+    };
+    b.onArrow = (d) => {
+      const cur = this.selected, list = this.shownList;
+      if (!cur) return;
+      let i = list.indexOf(cur);
+      if (i < 0) return;
+      do { i += d; } while (i >= 0 && i < list.length && !this.quotes[apiSymbol(list[i])]);      // 跳过没有行情的行
+      if (i < 0 || i >= list.length) return;                                                    // 到头了就停住
+      this.selected = list[i];
+      b.reveal(i); b.resetZoom();
+      this.fetchMinutes(list[i], false);
+      this.render(); this.scheduleAutoClose();
+    };
+    b.onHoverRow = (i) => {      // 鼠标在某一行停住 0.25 秒才预拉它的分时：点开时走势图直接出来，又不会因为划过一排就连发请求
+      clearTimeout(this.hoverFetch);
+      const list = this.shownList;
+      if (i == null || i >= list.length) return;
+      const raw = list[i];
+      this.hoverFetch = setTimeout(() => this.fetchMinutes(raw, false), 250);
+    };
     b.onCollapse = () => this.toggleMini();
     b.onQuit = () => Host.invoke('quit');
     b.onSelectTab = (i) => this.selectTab(i);
-    b.onClickRow = (i) => { if (i < this.shownList.length) this.flash(T('详情下一版就有', 'Details: coming soon')); };
+    b.onClickRow = (i) => {
+      const list = this.shownList;
+      if (i != null && i < list.length && this.quotes[apiSymbol(list[i])] && this.selected !== list[i]) {
+        this.selected = list[i];
+        b.reveal(i); b.resetZoom();
+        this.fetchMinutes(list[i], false);
+      } else this.selected = null;       // 再点一次同一行，或按 Esc，收起
+      this.render(); this.scheduleAutoClose();
+    };
     b.onReorder = (from, to) => {
       const list = this.shownList;
       if (from >= list.length || to >= list.length) return;
@@ -892,7 +1099,7 @@ const App = {
     const removeAll = (all, pred) => { for (let k = all.length - 1; k >= 0; k--) if (pred(all[k])) all.splice(k, 1); };
     b.onContextMenu = (row, p) => {
       const list = this.shownList;
-      if (row == null || row >= list.length) return;          // 空白处右键：Mac 版是打开设置，下一版加上
+      if (row == null || row >= list.length) { this.openMenu(); return; }          // 空白处右键：打开设置
       const raw = list[row], q = this.quotes[apiSymbol(raw)];
       const name = this.cfg.aliases[raw] || (q ? this.displayName(q, apiSymbol(raw)) : raw);
       const opts = [T('移除', 'Remove')];
@@ -984,7 +1191,7 @@ const App = {
         } else { this.bubble.pressed = null; this.dirty = true; }
         return;
       }
-      b.mouseUp(this.boardPoint(x, y));
+      b.mouseUp(this.boardPoint(x, y), e.detail || 1);
     });
     c.addEventListener('pointercancel', () => {
       this.press = null; this.bubblePress = null; this.bubble.pressed = null;
@@ -998,11 +1205,26 @@ const App = {
     c.addEventListener('wheel', (e) => {
       const { x, y } = pos(e), at = this.locate(x, y);
       if (at.who !== 'board') return;
-      const dy = e.deltaMode === 1 ? e.deltaY * b.layout().rowH : e.deltaY;
-      if (b.wheel(dy / this.uiScale)) e.preventDefault();
+      const k = e.deltaMode === 1 ? b.layout().rowH : 1;
+      if (b.wheel(e.deltaY * k / this.uiScale, at.p, e.deltaX * k / this.uiScale, e.ctrlKey)) e.preventDefault();
     }, { passive: false });
     document.addEventListener('pointerleave', () => { if (!Host.real) { this.cursor = { ...this.cursor, x: -9999, y: -9999, down: false }; this.setHovering(false); } });
     window.addEventListener('contextmenu', (e) => e.preventDefault());
+    document.addEventListener('keydown', (e) => {
+      if (e.ctrlKey || e.altKey || e.metaKey) { if (e.ctrlKey && (e.key === '=' || e.key === '-' || e.key === '0')) e.preventDefault(); return; }    // 不让网页自己缩放
+      if (e.isComposing) return;            // 正在用输入法打字
+      const inSearch = document.activeElement === this.searchInput;
+      if (inSearch) {
+        const n = b.pageRows.filter((r) => r.action).length;
+        if (e.key === 'ArrowDown') { if (n) { b.keySel = (b.keySel + 1) % n; this.dirty = true; } e.preventDefault(); }
+        else if (e.key === 'ArrowUp') { if (n) { b.keySel = (b.keySel + n - 1) % n; this.dirty = true; } e.preventDefault(); }
+        else if (e.key === 'Enter') { const i = b.keyRow; if (i != null) b.pageRows[i].action(); e.preventDefault(); }
+        else if (e.key === 'Escape') { this.closePage(); e.preventDefault(); }
+        return;
+      }
+      if (b.keyDown(e.key)) e.preventDefault();
+    });
+    this.searchInput.addEventListener('input', () => this.searchChanged(this.searchInput.value));
 
     // 外壳发来的事
     Host.listen('cursor', (p) => {
