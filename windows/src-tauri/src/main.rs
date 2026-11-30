@@ -357,6 +357,23 @@ fn toggle_shown(app: &AppHandle) {
     set_shown(app, !now);
 }
 
+/// 气泡开着时，把 R / C / H 三个字母登记成全局快捷键（不抢焦点：别的键照常打进用户正在用的程序，
+/// 只有这三个字母被接走）；气泡一收就撤掉。和 Mac 版一样
+#[tauri::command]
+fn bubble_keys(app: AppHandle, on: bool) {
+    let gs = app.global_shortcut();
+    for code in [Code::KeyC, Code::KeyR, Code::KeyH] {
+        let k = Shortcut::new(None, code);
+        if on {
+            if !gs.is_registered(k) {
+                let _ = gs.register(k);
+            }
+        } else if gs.is_registered(k) {
+            let _ = gs.unregister(k);
+        }
+    }
+}
+
 #[tauri::command]
 fn hide_window(app: AppHandle) {
     set_shown(&app, false);
@@ -409,7 +426,16 @@ fn main() {
                     if event.state() != ShortcutState::Pressed {
                         return;
                     }
-                    if *shortcut == show_key {
+                    if shortcut.mods.is_empty() {
+                        // 气泡开着时的 C / R / H
+                        let letter = match shortcut.key {
+                            Code::KeyC => "C",
+                            Code::KeyR => "R",
+                            Code::KeyH => "H",
+                            _ => return,
+                        };
+                        let _ = app.emit("bubble-key", letter);
+                    } else if *shortcut == show_key {
                         toggle_shown(app);
                     } else if *shortcut == board_key {
                         // 藏着的时候先叫出来；展开 / 收起交给网页
@@ -477,6 +503,7 @@ fn main() {
             autostart_set,
             shell_info,
             show_ready,
+            bubble_keys,
             hide_window,
             quit
         ])

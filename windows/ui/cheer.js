@@ -40,7 +40,7 @@ class Pose {
     }
     return p;
   }
-  static rest() { return new Pose({ aL: -32, aR: -32, leg: 2.8, hop: 0.9, lean: 0, spin: 0, face: 0 }); }
+  static rest() { return new Pose({ aL: -32, aR: -32, leg: 3.2, hop: 0.9, lean: 0, spin: 0, face: 0 }); }
 }
 
 const loosePomSpot = { x: 15.6, y: 30.6 };
@@ -211,12 +211,19 @@ class Mascot {
       g.fillStyle = panelFill(this.cfg.theme, true); g.fill();
       if (this.pillHot) { g.fillStyle = this.cfg.theme === 'light' ? gray(0.15, 0.16) : gray(0.88, 0.22); g.fill(); }
     }
-    if (this.fade > 0.01) {
-      g.save();
-      g.translate(this.offsetX * u, 0);
-      g.globalAlpha *= this.fade;
-      this.drawPass(g, side);
-      g.restore();
+    if (this.fade > 0.99) {
+      g.save(); g.translate(this.offsetX * u, 0); this.drawPass(g, side); g.restore();
+    } else if (this.fade > 0.01) {
+      // 淡出时整个人作为一张图一起变淡（和 Mac 版一样）：一笔一笔各自变淡的话，被压住的描边会透出来
+      const t = g.getTransform(), k = Math.hypot(t.a, t.b) || 1;
+      const off = this.fadeCanvas || (this.fadeCanvas = document.createElement('canvas'));
+      const px = Math.ceil(side * k);
+      if (off.width !== px) { off.width = px; off.height = px; }
+      const og = off.getContext('2d');
+      og.setTransform(1, 0, 0, 1, 0, 0); og.clearRect(0, 0, px, px);
+      og.setTransform(k, 0, 0, k, 0, 0); og.translate(this.offsetX * u, 0);
+      this.drawPass(og, side);
+      g.save(); g.globalAlpha *= this.fade; g.drawImage(off, 0, 0, side, side); g.restore();
     }
     if (this.loosePom) {
       const c = this.loosePom, sw = Math.pow(u, 0.85);

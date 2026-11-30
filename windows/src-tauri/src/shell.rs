@@ -86,6 +86,34 @@ mod imp {
         }
     }
 
+    /// 告诉网页鼠标在哪（相对窗口左上角，网页像素）、左键按着没有、窗口右上角在哪。
+    /// 拉拉队要知道鼠标是不是在它身边（不一定压在窗口上）、被拖着走时窗口有多快。
+    /// 鼠标离窗口很远、什么都没变时不发
+    fn report_cursor(app: &AppHandle, win: &WebviewWindow, c: POINT, r: RECT, dragging: bool) {
+        use std::sync::Mutex;
+        static LAST: Mutex<Option<(i32, i32, bool, i32, i32)>> = Mutex::new(None);
+        let down = primary_down();
+        let near = c.x > r.left - 160 && c.x < r.right + 160 && c.y > r.top - 160 && c.y < r.bottom + 160;
+        let key = (c.x, c.y, down, r.right, r.top);
+        let mut last = LAST.lock().unwrap();
+        if *last == Some(key) {
+            return;
+        }
+        let was_near = last.map(|(x, y, _, _, _)| x > r.left - 160 && x < r.right + 160 && y > r.top - 160 && y < r.bottom + 160).unwrap_or(false);
+        *last = Some(key);
+        if !near && !was_near && !dragging {
+            return;
+        }
+        let s = win.scale_factor().unwrap_or(1.0);
+        let _ = app.emit(
+            "cursor",
+            serde_json::json!({
+                "x": (c.x - r.left) as f64 / s, "y": (c.y - r.top) as f64 / s, "down": down,
+                "right": r.right as f64 / s, "top": r.top as f64 / s, "drag": dragging, "near": near,
+            }),
+        );
+    }
+
     pub fn cursor_offset(win: &WebviewWindow) -> Option<(i32, i32)> {
         let (c, r) = (cursor()?, window_rect(hwnd(win)?)?);
         Some((c.x - r.left, c.y - r.top))
@@ -119,6 +147,9 @@ mod imp {
                         unsafe {
                             let _ = SetWindowPos(h, None, c.x - dx, c.y - dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
                         }
+                        if let Some(r) = window_rect(h) {
+                            report_cursor(&app, &win, c, r, true);
+                        }
                     }
                 } else {
                     *sh.drag.lock().unwrap() = None;
@@ -132,6 +163,7 @@ mod imp {
 
             let mut inside = false;
             if let (Some(c), Some(r)) = (cursor(), window_rect(h)) {
+                report_cursor(&app, &win, c, r, false);
                 let scale = win.scale_factor().unwrap_or(1.0);
                 let (x, y) = ((c.x - r.left) as f64 / scale, (c.y - r.top) as f64 / scale);
                 inside = sh.rects.lock().unwrap().iter().any(|q| x >= q[0] && x < q[0] + q[2] && y >= q[1] && y < q[1] + q[3]);

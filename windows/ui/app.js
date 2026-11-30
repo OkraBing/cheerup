@@ -1,4 +1,9 @@
-// 主程序：相当于 Mac 版的 AppDelegate。管配置、行情刷新、哪一页、收起展开，把看板和拉拉队画到同一块画布上。
+// 主程序：相当于 Mac 版的 AppDelegate。管配置、行情刷新、哪一页、收起展开、拉拉队的状态，
+// 把看板、拉拉队、气泡画到同一块画布上。
+//
+// 窗口的摆法和 Mac 版一样是「右上角钉住」：拉拉队永远在窗口右上角，看板在它脚下往左、往下伸。
+// 画布上所有东西也都按窗口右边对齐来画。变大变小的过渡不靠一帧帧改窗口大小（Windows 上会卡），
+// 而是窗口先取两头里大的那个，在里面按右上角裁出过渡中的大小来画，播完再把窗口改成最终大小。
 'use strict';
 
 const App = {
@@ -19,43 +24,82 @@ const App = {
   flashText: null, flashTimer: null,
   timer: null, timerEvery: 0,
   readyShown: false,
-  lastFrame: null,           // 上次告诉外壳的窗口大小
-  lastRects: '',
   captureOn: null,
   board: new Board(),
   mascot: new Mascot(),
+  bubble: new Bubble(),
   canvas: null, g: null,
-  stage: { w: 0, h: 0 },
+  dirty: true,
+
+  // 窗口和过渡
+  win: { w: 0, h: 0 },       // 现在窗口有多大（网页像素）
+  target: { w: 0, h: 0 },    // 该有多大
+  anim: null,                // 正在过渡：{ from:{w,h}, to:{w,h}, start, dur }
+  cur: { w: 0, h: 0 },       // 过渡中这一刻的大小
+  folding: false,            // 看板正在收成拉拉队脚下那块板
+  foldE: 0,
+  lastFrameKey: '', lastRects: '',
+
+  // 鼠标（外壳每次鼠标在窗口附近动了都会告诉这里；用浏览器打开时靠页面自己的鼠标事件）
+  cursor: { x: -9999, y: -9999, down: false, right: 0, top: 0 },
   press: null,               // 在拉拉队身上按下：{x, y, moved}
+  bubblePress: null,
+
+  // ───────── 拉拉队的状态（和 Mac 版同名，说明见 Mac 版「拉拉队的状态：谁说了算」那一段） ─────────
+  manual: null,              // 用户在气泡里点了休息(false) / 加油(true)；null = 按作息来
+  marketLive: true,
+  scheduleKey: '',
+  marketCheckedAt: 0,
+  cheerStart: 0,
+  cheerBlendFrom: null, cheerBlendStart: 0,
+  cheerResting: false,
+  lastNearAt: 0,
+  gazeHeld: { x: 0, y: 0 },
+  nearLatch: false,
+  bubbleOpen: false, bubbleLeftAt: 0, bubbleHoverAt: 0, bubbleMuted: false, bubbleShrinkPending: false,
+  muteZone: null, muteOutAt: 0, nearMuted: false,
+  swapStart: 0, swapFrom: null, swapRestarted: false, swapPending: false,
+  teaStart: 0, teaFrom: new Pose(), teaLoopBase: 0, teaRestarted: false, teaInRest: false,
+  restCoffeeAt: 0, coffeeDecided: false, lastActEnd: 0, actGap: 10,
+  lastModeCheer: true, modeKnown: false,
+  awayState: 0, awayStart: 0, awayFrom: new Pose(), returnRestarted: false,
+  wobble: new Wobble(),
+  lastOrigin: null, lastOriginAt: 0, lastMovedAt: 0, dragVX: 0, dragVY: 0,
+  cheerRunning: false, lastTick: 0, bubbleKeysOn: false,
+
+  get modeCheer() { return this.manual != null ? this.manual : this.marketLive; },
+  get resting0() { return !this.modeCheer; },
 
   // ───────── 尺寸 ─────────
   get cheerStyle() { return this.cfg.miniStyle !== 'face'; },
+  get mascotVisible() { return this.cheerStyle; },
   get uiScale() { return { s: 0.9, l: 1.2, xl: 1.4 }[this.cfg.uiSize] || 1; },
   get mascotSide() { return { s: 68, l: 112 }[this.cfg.mascotSize] || 88; },
   get stageTop() { return this.cheerStyle ? Math.floor(this.mascotSide * 33 / 38) : 0; },
+  get bubbleTuck() { return Math.floor(this.mascotSide * 0.22); },
+  get bubbleWidth() { return this.bubbleOpen ? Math.max(0, this.bubble.size().w + 3 - this.bubbleTuck) : 0; },
+  /** 拉拉队那一块在窗口里的位置：始终是窗口的右上角 */
+  get mascotRect() { const m = this.mascotSide; return { x: this.win.w - m, y: 0, w: m, h: m }; },
 
   // ───────── 列表 ─────────
   get allStocks() { return this.cfg.stocks.slice(0, maxStocks); },
-  /** 有股票的市场才有标签页 */
   get tabIDs() { return this.cfg.tabOrder.filter((id) => this.allStocks.some((s) => tabOf(s) === id)); },
-  /** 当前这一页显示的股票 */
   get shownList() {
     const ids = this.tabIDs, cur = ids.includes(this.tab) ? this.tab : (ids[0] || 'a');
     return this.allStocks.filter((s) => tabOf(s) === cur);
   },
   displayName(q, key) {
-    const en = q.f[46] || '';
-    const m = Market.of(key);
+    const en = q.f[46] || '', m = Market.of(key);
     if (lang === 'en' && (m === 'hk' || m === 'us') && en && /^[\x00-\x7f]+$/.test(en) && Number.isNaN(Number(en))) return en;
     return q.name;
   },
-  /** 国际金价、银价按汇率折成元/克（只要汇率在） */
   inGrams(q, key) {
     const rate = this.quotes.whUSDCNY && this.quotes.whUSDCNY.price;
     if (!['hf_XAU', 'hf_GC', 'hf_XAG', 'hf_SI'].includes(key) || !rate) return q;
     const k = rate / 31.1035;
     return makeQuote({ ...q, price: q.price * k, prevClose: q.prevClose * k, open: q.open * k, high: q.high * k, low: q.low * k, unit: '元/克' });
   },
+  greenUpFor(tab) { return tab === 'us' ? this.cfg.usGreenUp : this.cfg.upColor === 'green'; },
 
   // ───────── 启动 ─────────
   async start() {
@@ -64,15 +108,19 @@ const App = {
     const st = (await Host.invoke('store_get')) || {};
     this.tab = typeof st.tab === 'string' ? st.tab : 'a';
     this.mini = st.mini === true;
+    if (st.away === true) this.awayState = 2;        // 上次退出时它是藏着的：这次还是只有花球
     const file = await Host.invoke('config_read');
     this.applyConfigText(file && file.text, file && file.mtime);
-    for (const id of ['a', 'hk', 'us']) {        // 先把上次存的行情读出来，小窗一出现就有数，不用等网络
+    this.mascot.cfg = { ...this.cfg };
+    this.mascot.greenUp = this.greenUpFor(this.tab);
+    for (const id of ['a', 'hk', 'us']) {
       const t = await Host.invoke('cache_read', { name: id });
       if (t) Object.assign(this.quotes, parseQuotes(t));
     }
     this.wire();
     this.render();
     this.refresh();
+    this.updateCheer();
     requestAnimationFrame((t) => this.frame(t));
   },
 
@@ -86,7 +134,15 @@ const App = {
   applyConfig() {
     lang = this.cfg.language || systemLang();
     this.board.setCfg(this.cfg);
-    this.mascot.cfg = this.cfg;
+    // 在设置里换了花球配色：也背手换一副，新颜色等手在身后时才换上
+    const mc = { ...this.cfg }, now = performance.now() / 1000;
+    if (this.mascot.cfg.pomColor !== this.cfg.pomColor && this.cheerRunning) {
+      if (this.teaStart > 0) this.swapPending = true;
+      else if (this.swapStart === 0) this.swapStart = now;
+      if (this.swapPending || (this.swapStart > 0 && !swapState(Math.min((now - this.swapStart) / swapSeconds, 1)).found)) mc.pomColor = this.mascot.cfg.pomColor;
+    }
+    this.mascot.cfg = mc;
+    if (!this.mascotVisible && this.bubbleOpen) this.bubbleOpen = false;
     const every = this.cfg.refreshSeconds * 1000;
     if (every !== this.timerEvery) {
       clearInterval(this.timer);
@@ -96,7 +152,6 @@ const App = {
     this.syncCapture();
   },
 
-  /** 截图和屏幕共享里看不见：配置里打开后，只有鼠标停在上面时才看得到（和 Mac 版一样） */
   syncCapture() {
     const on = this.cfg.hideFromScreenShare && !this.hovering;
     if (on !== this.captureOn) { this.captureOn = on; Host.invoke('set_capture_hidden', { on }); }
@@ -104,25 +159,21 @@ const App = {
 
   // ───────── 行情 ─────────
 
-  /** auto = 定时器触发的那种。鼠标移上来、换标签、改了列表这些主动的操作不受下面的限速 */
   async refresh(auto = false) {
     const mt = await Host.invoke('config_mtime');
-    if (!mt || mt !== this.configMTime) {       // 配置文件没改过就不重新读、不重新应用
+    if (!mt || mt !== this.configMTime) {
       const file = await Host.invoke('config_read');
       this.applyConfigText(file && file.text, file && file.mtime);
     }
-    // 隐藏或收起时不联网：没人看，也少留痕迹
     if (!this.shown || this.mini) { this.render(); return; }
     if (this.fetching && auto) return;
     const list = this.shownList;
     if (auto) {
-      // 这一页的市场没在交易时，价格不会变：定时的那种刷新放慢到一分钟一次
       const mk = this.tab === 'us' ? 'us' : (this.tab === 'hk' ? 'hk' : 'aStock');
       const hasCmdty = list.some((s) => isValidCode(s) && Market.of(apiSymbol(s)) === 'cmdty') && Market.status('cmdty')[1];
       if (!Market.status(mk)[1] && !hasCmdty && Date.now() - this.lastFetchAt < 60e3) return;
     }
     const symbols = [...new Set(list.filter(isValidCode).map(apiSymbol))];
-    // 这一页里有黄金、白银、原油相关的产品时，顺带把对应的国际价格一起问回来（同一个请求，不多发）
     const ask = [...symbols];
     for (const k of symbols) {
       if (Market.of(k) === 'cmdty') continue;
@@ -139,10 +190,7 @@ const App = {
     this.fetching = false;
     const parsed = text ? parseQuotes(text) : {};
     const ok = Object.keys(parsed).length > 0;
-    if (ok && Date.now() - this.cacheSavedAt > 20e3) {      // 存一份，下次启动先显示它
-      this.cacheSavedAt = Date.now();
-      Host.invoke('cache_write', { name: tab, text });
-    }
+    if (ok && Date.now() - this.cacheSavedAt > 20e3) { this.cacheSavedAt = Date.now(); Host.invoke('cache_write', { name: tab, text }); }
     this.failed = !ok;
     if (ok) { this.everLoaded = true; this.lastOK = new Date(); }
     Object.assign(this.quotes, parsed);
@@ -159,7 +207,6 @@ const App = {
     return parts.join(' · ');
   },
 
-  /** 标题条上临时显示几秒的一句话 */
   flash(text) {
     this.flashText = text;
     clearTimeout(this.flashTimer);
@@ -167,9 +214,8 @@ const App = {
     this.render();
   },
 
-  // ───────── 改配置文件（增删、排序都是直接改 config.json 里的列表） ─────────
+  // ───────── 改配置文件 ─────────
 
-  /** 读出配置 → 改 → 写回。配置格式有误时不动文件，返回 false */
   async mutateConfigObject(change) {
     const file = await Host.invoke('config_read');
     let obj;
@@ -189,7 +235,7 @@ const App = {
   },
   async edit(change) { if (!(await this.mutateStocks(change))) this.flash(T('配置文件有误，没保存', 'Config file error. Not saved')); },
 
-  // ───────── 界面 ─────────
+  // ───────── 排版 ─────────
 
   render() {
     const list = this.shownList, rows = [];
@@ -206,7 +252,7 @@ const App = {
       }
       const q = this.inGrams(q0, key);
       const label = alias || (this.cfg.label === 'code' ? raw : this.displayName(q, key));
-      if (!q.live) {      // 开盘前 / 停牌：现价是 0，只显示昨收，不算涨跌
+      if (!q.live) {
         rows.push({ cells: [{ text: label }, { text: fmtP(q.prevClose), right: true, dim: true }, { text: '—', right: true, dim: true }], direction: 0 });
         continue;
       }
@@ -219,94 +265,567 @@ const App = {
     const b = this.board;
     b.tabs = ids.length > 1 ? ids.map((id) => tabNames()[id] || id) : [];
     b.tabIndex = Math.max(0, ids.indexOf(this.tab));
-    b.greenUp = this.tab === 'us' ? this.cfg.usGreenUp : this.cfg.upColor === 'green';
+    b.greenUp = this.greenUpFor(this.tab);
     b.status = this.statusText();
     b.setRows(rows);
-    this.mascot.greenUp = b.greenUp;
-    this.mascot.onBoard = !this.mini;
+    if (this.mascot.greenUp !== b.greenUp) {
+      // 花球跟着市场变色时，不是直接换颜色：背过手去换一副（cheerTick 里做）
+      if (this.cfg.pomColor === 'auto' && this.cfg.color && this.cheerRunning && this.mascotVisible) {
+        if (this.teaStart > 0) this.swapPending = true; else if (this.swapStart === 0) this.swapStart = performance.now() / 1000;
+      } else this.mascot.greenUp = b.greenUp;
+    }
+    this.mascot.onBoard = !this.mini || this.folding;
     this.layoutStage();
     this.dirty = true;
   },
 
-  /** 算窗口该多大，告诉外壳；顺便告诉外壳哪些地方有内容（其余地方鼠标点穿） */
-  layoutStage() {
-    const side = this.mascotSide, top = this.stageTop, s = this.uiScale;
+  /** 窗口该有多大（网页像素） */
+  stageSize() {
+    const side = this.mascotSide, s = this.uiScale;
     let w, h;
     if (this.mini) { w = side; h = side; }
-    else {
-      const bs = this.board.size();
-      w = Math.ceil(bs.w * s); h = Math.ceil(bs.h * s) + top;
+    else { const bs = this.board.size(); w = Math.ceil(bs.w * s); h = Math.ceil(bs.h * s) + this.stageTop; }
+    if (this.cheerStyle && this.bubbleOpen) {         // 收起时窗口往左伸出一块放气泡；气泡比拉拉队高的话，往下也多留一点
+      w = Math.max(w, side + this.bubbleWidth);
+      h = Math.max(h, this.bubble.size().h + 2);
     }
-    this.stage = { w, h };
-    const dpr = window.devicePixelRatio || 1;
-    const c = this.canvas;
-    if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) {
-      c.width = Math.round(w * dpr); c.height = Math.round(h * dpr);
-      c.style.width = w + 'px'; c.style.height = h + 'px';
+    return { w, h };
+  },
+
+  layoutStage(snap = false) {
+    const to = this.stageSize();
+    const changed = to.w !== this.target.w || to.h !== this.target.h;
+    this.target = to;
+    if (changed) {
+      const from = this.anim ? { ...this.cur } : { ...this.win };
+      if (snap || !this.shown || !this.readyShown || (from.w === 0 && from.h === 0)) {
+        this.anim = null; this.cur = { ...to };
+        if (this.folding) this.endFold();
+      } else {
+        // 收起、展开慢一点，看得清它怎么变的
+        const dur = this.folding ? 0.2 : (this.mini || from.h <= this.mascotSide + 1 ? 0.2 : 0.16);
+        this.anim = { from, to, start: performance.now() / 1000, dur };
+      }
     }
-    const key = `${w}x${h}`;
-    if (key !== this.lastFrame) {
-      this.lastFrame = key;
-      Host.invoke('set_frame', { w, h });
-    }
-    const rects = this.mini ? [[0, 0, side, side]] : [[0, top, w, h - top], [w - side, 0, side, top]];
-    const rk = JSON.stringify(rects);
-    if (rk !== this.lastRects) { this.lastRects = rk; Host.invoke('set_hit_rects', { rects }); }
+    this.applyWindow();
     if (!this.readyShown) { this.readyShown = true; Host.invoke('show_ready'); }
     this.applyOpacity();
   },
 
-  applyOpacity() {
-    const c = this.cfg;
-    const a = this.hovering ? c.hoverOpacity : (this.mini ? Math.max(c.opacity, 0.8) : c.opacity);
-    this.canvas.style.opacity = String(a);
+  /** 窗口大小：过渡中取两头里大的那个，播完是最终大小 */
+  applyWindow() {
+    const a = this.anim;
+    const w = a ? Math.max(a.from.w, a.to.w) : this.target.w, h = a ? Math.max(a.from.h, a.to.h) : this.target.h;
+    if (w !== this.win.w || h !== this.win.h) {
+      this.win = { w, h };
+      const dpr = window.devicePixelRatio || 1, c = this.canvas;
+      c.width = Math.round(w * dpr); c.height = Math.round(h * dpr);
+      c.style.width = w + 'px'; c.style.height = h + 'px';
+    }
+    const key = `${w}x${h}`;
+    if (key !== this.lastFrameKey) { this.lastFrameKey = key; Host.invoke('set_frame', { w, h }); }
+    if (this.bubbleOpen) this.placeBubble();
+    this.updateRects();
+    this.dirty = true;
   },
+
+  /** 告诉外壳哪些地方有内容：看板、拉拉队、气泡。其余地方鼠标点穿 */
+  updateRects() {
+    const W = this.win.w, side = this.mascotSide, top = this.stageTop, rects = [];
+    if (this.mascotVisible || this.mini) rects.push([W - side, 0, side, this.mini ? side : top]);
+    if (!this.mini && !this.folding) { const t = this.target; rects.push([W - t.w, top, t.w, t.h - top]); }
+    if (this.bubbleOpen) { const s = this.bubble.size(); rects.push([this.bubble.x, this.bubble.y, s.w, s.h]); }
+    const rk = JSON.stringify(rects);
+    if (rk !== this.lastRects) { this.lastRects = rk; Host.invoke('set_hit_rects', { rects }); }
+  },
+
+  applyOpacity() {
+    const c = this.cfg, want = this.selectedDetail || this.board.page;
+    const a = this.hovering || want ? c.hoverOpacity : (this.mini ? Math.max(c.opacity, 0.8) : c.opacity);
+    if (this.canvas.style.opacity !== String(a)) this.canvas.style.opacity = String(a);
+  },
+
+  stepAnim(now) {
+    const a = this.anim;
+    if (!a) { this.cur = { ...this.target }; return; }
+    const p = Math.min(1, (now - a.start) / a.dur), e = 1 - Math.pow(1 - p, 3);       // 先快后慢
+    const m = (x, y) => Math.round(x + (y - x) * e);
+    this.cur = { w: m(a.from.w, a.to.w), h: m(a.from.h, a.to.h) };
+    if (this.folding) this.foldE = e;
+    this.dirty = true;
+    if (p >= 1) {
+      this.anim = null; this.cur = { ...this.target };
+      this.endFold();
+      this.applyWindow();
+    }
+  },
+
+  /** 收起的那一小段播完：面板藏起来，脚下换回拉拉队自己的那块板 */
+  endFold() {
+    if (!this.folding) return;
+    this.folding = false;
+    this.mascot.onBoard = !this.mini;
+    this.updateRects();
+    this.dirty = true;
+  },
+
+  // ───────── 画 ─────────
 
   draw() {
-    const g = this.g, dpr = window.devicePixelRatio || 1, { w, h } = this.stage;
+    const g = this.g, dpr = window.devicePixelRatio || 1, W = this.win.w, H = this.win.h;
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
-    g.clearRect(0, 0, w, h);
-    const side = this.mascotSide, top = this.stageTop, s = this.uiScale;
-    if (!this.mini) {
+    g.clearRect(0, 0, W, H);
+    const side = this.mascotSide, top = this.stageTop, s = this.uiScale, cur = this.cur;
+    g.save();
+    g.beginPath(); g.rect(W - cur.w, 0, cur.w, cur.h); g.clip();        // 过渡中：按右上角裁出这一刻的大小
+    if (this.folding) this.drawFold(g);
+    else if (!this.mini && cur.h > top) {
       g.save();
-      g.translate(0, top); g.scale(s, s);
-      this.board.draw(g, w / s, (h - top) / s);
+      g.translate(W - cur.w, top); g.scale(s, s);
+      this.board.draw(g, cur.w / s, (cur.h - top) / s);
       g.restore();
     }
-    if (this.cheerStyle) {
-      g.save();
-      g.translate(w - side, 0);
-      this.mascot.draw(g, side);
-      g.restore();
-    }
+    if (this.mascotVisible) { g.save(); g.translate(W - side, 0); this.mascot.draw(g, side); g.restore(); }
+    if (this.bubbleOpen) this.bubble.draw(g);
+    g.restore();
   },
 
-  /** 每一帧：拉拉队呼吸（会跳的那一套在下一批加上），有变化就重画 */
+  /** 收起的过程：面板不是一下子消失，底板一边缩一边变成拉拉队脚下那块板 */
+  drawFold(g) {
+    const W = this.win.w, e = this.foldE, side = this.mascotSide, u = side / 38, top = this.stageTop;
+    const fw = this.anim ? this.anim.from.w : this.target.w, fh = this.anim ? this.anim.from.h : this.target.h;
+    const start = { x: W - fw, y: top, w: fw, h: fh - top };
+    const end = { x: W - side + 11.5 * u, y: 32.4 * u, w: 15 * u, h: 3.4 * u };
+    const m = (a, b) => a + (b - a) * e;
+    const r = { x: m(start.x, end.x), y: m(start.y, end.y), w: m(start.w, end.w), h: m(start.h, end.h) };
+    const rad = Math.min(m(7 * this.uiScale, r.h / 2), r.h / 2);
+    roundRect(g, r.x, r.y, r.w, r.h, rad);
+    g.fillStyle = this.cfg.theme === 'light' ? gray(1, 0.85) : gray(0.08, this.cfg.theme === 'none' ? 0 : 0.8);
+    g.fill();
+  },
+
+  /** 每一帧：推进过渡，一秒 30 拍算拉拉队，有变化就重画 */
   frame(t) {
     requestAnimationFrame((tt) => this.frame(tt));
     if (!this.shown) return;
-    if (this.lastTick && t - this.lastTick < 1000 / 31) return;     // 和 Mac 版一样，一秒 30 拍
-    this.lastTick = t;
-    if (this.cheerStyle) { this.mascot.setPose(Pose.resting(t / 1000, false)); this.dirty = true; }
+    const now = t / 1000;
+    if (this.anim) this.stepAnim(now);
+    if (this.cheerRunning && now - this.lastTick >= 1 / 31) { this.lastTick = now; this.cheerTick(now); }
     if (this.dirty) { this.dirty = false; this.draw(); }
+  },
+
+  // ───────── 气泡 ─────────
+
+  /** 重新算一遍作息，并按规则清 manual。每 5 秒一次；改了设置、换了标签、点了气泡之后立刻再算一次 */
+  refreshMode() {
+    const which = this.cfg.restSchedule === 'auto' ? this.tab : this.cfg.restSchedule;
+    const mk = which === 'us' ? 'us' : (which === 'hk' ? 'hk' : 'aStock');
+    const live = which === 'never' || Market.status(mk)[1];
+    const key = this.cfg.restSchedule + '|' + which;
+    const sameMarket = key === this.scheduleKey;
+    const settingChanged = this.scheduleKey !== '' && !this.scheduleKey.startsWith(this.cfg.restSchedule + '|');
+    if (settingChanged) this.manual = null;
+    else if (sameMarket && live !== this.marketLive) this.manual = null;
+    this.scheduleKey = key;
+    this.marketLive = live;
+    if (this.manual === live) this.manual = null;
+    this.syncBubble();
+  },
+  syncBubble() {
+    if (!this.bubbleOpen) return;
+    this.bubble.items = [{ icon: 'cheer', text: T('加油', 'Cheer') }, { icon: 'rest', text: T('休息', 'Rest') }, { icon: 'hide', text: T('隐藏', 'Hide') }, { icon: 'quit', text: T('退出', 'Quit') }];
+    this.bubble.selected = null;
+  },
+  openBubble() {
+    const b = this.bubble, side = this.mascotSide;
+    b.theme = this.cfg.theme; b.fontSize = this.cfg.fontSize * Math.min(this.uiScale, Math.max(1, side / 68));
+    this.bubbleOpen = true; this.bubbleLeftAt = 0;
+    b.items = []; this.refreshMode();
+    const room = Math.max(44, (this.mini ? side : this.stageTop) - 2);
+    b.maxH = room;
+    const sz = b.size(), u = side / 38;
+    const headY = (10.4 + 0.9) * u;
+    const y = Math.min(Math.max(1, headY - sz.h * 0.42), Math.max(1, room - sz.h));
+    b.tailY = headY - y;
+    this.render();                                   // 收起状态下窗口要先往左伸出一块给气泡
+    b.hover = null;
+    this.placeBubble(y);
+    this.dirty = true;
+  },
+  /** 气泡钉在拉拉队左边，跟着窗口右边走 */
+  placeBubble(y = this.bubble.y) {
+    const sz = this.bubble.size();
+    this.bubble.x = this.win.w - this.mascotSide + this.bubbleTuck - sz.w;
+    this.bubble.y = y;
+    this.updateRects();
+  },
+  closeBubble() {
+    if (!this.bubbleOpen) return;
+    this.bubbleOpen = false;
+    this.render();
+  },
+  /** 点了气泡里的第 i 项：加油 / 休息 / 隐藏 / 退出 */
+  pickBubble(i) {
+    if (i === 3) { Host.invoke('quit'); return; }
+    this.bubbleMuted = true;
+    const now = performance.now() / 1000;
+    if (i === 2) { this.closeBubble(); this.startLeaving(); return; }
+    const wantCheer = i === 0;
+    if (!wantCheer && this.teaStart === 0) {
+      // 每次点「休息」都掷一次：一半的机会先喝杯咖啡再睡，另一半直接去睡
+      const coffee = Math.random() < 0.5;
+      this.restCoffeeAt = now + (coffee ? 0.25 : 50 + Math.random() * 35);
+      this.coffeeDecided = true;
+      if (coffee) this.lastActEnd = 0;
+    }
+    const zone = () => {
+      const m = this.mascotRect, s = this.bubble.size();
+      const a = { x: m.x - 40, y: m.y - 40, w: m.w + 80, h: m.h + 80 };
+      const b = { x: this.bubble.x - 24, y: this.bubble.y - 24, w: s.w + 48, h: s.h + 48 };
+      const x = Math.min(a.x, b.x), y = Math.min(a.y, b.y);
+      return { x, y, w: Math.max(a.x + a.w, b.x + b.w) - x, h: Math.max(a.y + a.h, b.y + b.h) - y };
+    };
+    if (wantCheer === this.modeCheer) {
+      if (!wantCheer) { this.muteZone = zone(); this.muteOutAt = 0; this.nearMuted = true; this.lastNearAt = now - 4.5; }
+      this.closeBubble(); return;
+    }
+    this.manual = wantCheer;
+    this.refreshMode();
+    // 这一次悬停先不算：点加油就马上开跳；点休息就马上犯困，两秒左右睡着
+    this.nearMuted = true;
+    this.muteZone = zone(); this.muteOutAt = 0;
+    this.lastNearAt = now - 4.5;
+    this.closeBubble();
+  },
+  syncBubbleKeys() {
+    const want = this.bubbleOpen && this.shown;
+    if (want !== this.bubbleKeysOn) { this.bubbleKeysOn = want; Host.invoke('bubble_keys', { on: want }); }
+  },
+
+  startLeaving() {
+    if (this.awayState !== 0 || !this.cheerRunning) return;
+    this.awayFrom = new Pose(this.mascot.pose);
+    this.awayState = 1; this.awayStart = performance.now() / 1000;
+    Host.invoke('store_set', { key: 'away', value: true });
+  },
+  startReturning() {
+    if (this.awayState !== 2) return;
+    this.awayState = 3; this.awayStart = performance.now() / 1000; this.returnRestarted = false;
+    Host.invoke('store_set', { key: 'away', value: false });
+    this.bubbleMuted = true;
+  },
+
+  /** 拉拉队的节拍：显示着、拉拉队在的时候才跑 */
+  updateCheer() {
+    const run = this.shown && this.mascotVisible;
+    if (!run) {
+      if (this.bubbleOpen) { this.bubbleOpen = false; this.render(); }
+      this.cheerRunning = false; this.syncBubbleKeys(); return;
+    }
+    if (this.cheerRunning) return;
+    const now = performance.now() / 1000;
+    this.cheerStart = now + 0.25;
+    this.cheerBlendFrom = null;
+    this.cheerResting = false; this.marketCheckedAt = 0;
+    this.mascot.setPose(new Pose(cheerRoutine[0][0]));
+    this.cheerRunning = true;
+    this.syncBubbleKeys();
+  },
+
+  inRect(p, r, pad = 0) { return p.x >= r.x - pad && p.x < r.x + r.w + pad && p.y >= r.y - pad && p.y < r.y + r.h + pad; },
+  /** 鼠标是不是在看得见的东西上（面板、拉拉队、气泡）；窗口左上那块透明的空白不算 */
+  mouseInside() {
+    const c = this.cursor;
+    if (this.mascotVisible && this.inRect(c, this.mascotRect)) return true;
+    if (this.bubbleOpen && this.bubble.contains(c.x, c.y)) return true;
+    if (this.mini) return false;
+    const t = this.target;
+    return this.inRect(c, { x: this.win.w - t.w, y: this.stageTop, w: t.w, h: t.h - this.stageTop });
+  },
+
+  cheerTick(now) {
+    const m = this.mascot, c = this.cursor;
+    if (now - this.marketCheckedAt > 5) { this.marketCheckedAt = now; this.refreshMode(); }
+    const mr = this.mascotRect;
+    // 鼠标在它周围一圈就算在看它；进来的线（30）比出去的线（48）靠里，停在边界上时不会来回闪
+    let near = (this.mascotVisible && this.inRect(c, mr, this.nearLatch ? 48 : 30)) || (!this.mini && this.mouseInside());
+    this.nearLatch = near;
+    if (this.nearMuted) {
+      if ((this.muteZone && this.inRect(c, this.muteZone)) || near) this.muteOutAt = 0;
+      else if (this.muteOutAt === 0) this.muteOutAt = now;
+      else if (now - this.muteOutAt > 0.5) this.nearMuted = false;
+      near = false;
+    }
+    if (near) this.lastNearAt = now;
+    const onMascotArea = this.mascotVisible && this.inRect(c, mr);
+    const onMascot = onMascotArea && this.awayState === 0;
+    const mp = { x: c.x - mr.x, y: c.y - mr.y };
+    const pr = m.pillRect(this.mascotSide);
+    const hot = this.mini && onMascotArea && this.inRect(mp, pr, 3);
+    if (hot !== m.pillHot) { m.pillHot = hot; this.dirty = true; }
+    if (!onMascot) { this.bubbleHoverAt = 0; this.bubbleMuted = false; }
+    else if (this.bubbleHoverAt === 0) this.bubbleHoverAt = now;
+    // 按着鼠标（点它、拖它）的时候不出气泡；已经出来的马上藏掉，窗口等松手再缩
+    const pressing = c.down;
+    const onBubble = this.bubbleOpen && this.bubble.contains(c.x, c.y);
+    if (pressing && !onBubble && (onMascot || this.bubbleOpen)) {
+      this.bubbleMuted = true;
+      if (this.bubbleOpen) { this.bubbleOpen = false; this.bubbleShrinkPending = true; this.updateRects(); this.dirty = true; }
+    }
+    if (!pressing && this.bubbleShrinkPending) { this.bubbleShrinkPending = false; this.render(); }
+    // 鼠标要进到它身上里面一点才开气泡
+    const wellInside = onMascot && this.inRect(c, { x: mr.x + 4, y: mr.y + 4, w: mr.w - 8, h: mr.h - 8 });
+    if (wellInside && !pressing && !this.bubbleOpen && !this.bubbleMuted && !this.bubbleShrinkPending && !this.folding && !this.anim) this.openBubble();
+    if (this.bubbleOpen) {
+      const stillOn = this.inRect(c, mr, 6) || this.bubble.contains(c.x, c.y, 6);
+      if (stillOn) this.bubbleLeftAt = 0;
+      else if (this.bubbleLeftAt === 0) this.bubbleLeftAt = now;
+      else if (now - this.bubbleLeftAt > 0.15) this.closeBubble();
+    }
+    if (this.bubbleOpen) {
+      near = true; this.lastNearAt = now;
+      const h = this.bubble.rowAt(c.x, c.y);
+      if (h !== this.bubble.hover) { this.bubble.hover = h; this.dirty = true; }
+    }
+    // 鼠标走开后不是马上睡：先醒着 1.5 秒，然后 5 秒里眼皮越来越沉，最后才睡着
+    const away = now - this.lastNearAt;
+    const drowsy = Math.min(Math.max((away - 1.5) / 5.0, 0), 1);
+    const off = this.resting0;
+    const asleep = off && !near && drowsy >= 1;
+    const resting = near || off;
+    if (resting !== this.cheerResting) {
+      this.cheerResting = resting;
+      this.cheerBlendFrom = new Pose(m.pose); this.cheerBlendStart = now;
+      if (!resting) this.cheerStart = now + 0.3;
+    }
+    const rt = Math.round(now * 20) / 20;
+    let target = resting ? Pose.resting(rt, asleep) : cheerPose(Math.max(0, now - this.cheerStart));
+    let sleepyBlink = false, zFade = 1;
+    if (resting && !near && off && drowsy > 0) {
+      // 犯困：眨眼越来越慢、闭着的时间越来越长，头一点一点往下掉
+      const since = Math.max(0, away - 6.5);
+      const ph = (rt / 1.6) % 1;
+      const amp = asleep ? Math.max(0, 1 - since / 2) : drowsy;
+      target.hop += 1.1 * amp * Math.max(0, Math.sin(ph * 2 * Math.PI));
+      target.lean += 0.5 * drowsy;
+      if (asleep) zFade = Math.min(1, since / 1.5);
+      else sleepyBlink = ph < 0.15 + 0.8 * drowsy;
+    }
+    if (zFade !== m.zFade) { m.zFade = zFade; this.dirty = true; }
+    // 鼠标在身边：醒着，眼睛跟着鼠标走
+    let gaze = { x: 0, y: 0 };
+    if (near) {
+      const half = Math.max(this.mascotSide, 1) / 2;
+      const dx = mp.x - half, dy = mp.y - this.mascotSide * 0.27, dist = Math.hypot(dx, dy);
+      const amount = Math.min(1, dist / (dist + half * 0.5) * 1.2);
+      if (dist > 0.5) gaze = { x: Math.round((dx / dist * amount) * 40) / 40, y: Math.round((dy / dist * amount) * 40) / 40 };
+      this.gazeHeld = gaze;
+    } else if (away < 2.0) {
+      const x = Math.min(Math.max((away - 0.7) / 1.3, 0), 1), k = 1 - x * x * (3 - 2 * x);
+      gaze = { x: Math.round(this.gazeHeld.x * k * 50) / 50, y: Math.round(this.gazeHeld.y * k * 50) / 50 };
+    }
+    if (this.bubbleOpen) gaze = { x: -0.95, y: -0.35 };                  // 抬头看着左边的气泡
+    if (pressing && (onMascot || this.mouseInside())) gaze = { x: 0, y: 0 };
+    const cg = m.gaze;
+    let eased = { x: cg.x + (gaze.x - cg.x) * 0.22, y: cg.y + (gaze.y - cg.y) * 0.22 };
+    if (Math.abs(eased.x - gaze.x) < 0.02 && Math.abs(eased.y - gaze.y) < 0.02) eased = gaze;
+    if (eased.x !== cg.x || eased.y !== cg.y || near !== m.facing) { m.gaze = eased; m.facing = near; this.dirty = true; }
+    if (this.cheerBlendFrom) {                          // 进入或离开休息：用 0.3 秒过渡过去，不硬切
+      const x = Math.min(1, (now - this.cheerBlendStart) / 0.3);
+      if (x >= 1) this.cheerBlendFrom = null; else target = this.cheerBlendFrom.mix(target, x * x * (3 - 2 * x));
+    }
+    let behind = 0, dig = 0;
+    if (this.swapStart > 0) {
+      const x = (now - this.swapStart) / swapSeconds;
+      const st = swapState(Math.min(x, 1));
+      if ((st.found || x >= 1) && m.greenUp !== this.board.greenUp) { m.greenUp = this.board.greenUp; this.dirty = true; }
+      if ((st.found || x >= 1) && m.cfg.pomColor !== this.cfg.pomColor) { m.cfg = { ...m.cfg, pomColor: this.cfg.pomColor }; this.dirty = true; }
+      const stand = new Pose({ face: 1, z: target.z });
+      if (!this.swapFrom) this.swapFrom = new Pose(m.pose);
+      // 手开始往外拿的那一刻，后面的动作就已经开始了：从「跳起、双手举高」那一拍接上
+      if (x >= swapOut && !this.swapRestarted) {
+        this.swapRestarted = true;
+        this.cheerStart = now - cheerRejoinAt;
+        this.cheerBlendFrom = null;
+        if (!resting) target = cheerPose(Math.max(0, now - this.cheerStart));
+      }
+      if (x >= 1) {
+        this.lastActEnd = now;
+        this.swapStart = 0; this.swapFrom = null; this.swapRestarted = false;
+      } else {
+        behind = st.behind; dig = st.dig;
+        const keepFace = target.face, live = target;
+        if (x < swapIn) target = (this.swapFrom || stand).mix(stand, behind);
+        else if (x < swapOut) target = new Pose(stand);
+        else target = stand.mix(live, 1 - behind);
+        if (x < swapOut) target.face = !asleep && drowsy === 0 ? 1 : keepFace;
+        if (!near && !asleep) {
+          const gy = Math.round(behind * (st.found ? 0 : 0.35) * 20) / 20;
+          if (m.gaze.x !== 0 || m.gaze.y !== gy) { m.gaze = { x: 0, y: gy }; this.dirty = true; }
+        }
+      }
+    }
+    this.syncBubbleKeys();
+    if (dig !== m.dig) { m.dig = dig; this.dirty = true; }
+    // 鼠标停在它身上（气泡开着）时：歪头、一只手抬到下巴、头边冒个问号；按住拖动、换花球时不摆
+    const wantCurious = (this.bubbleOpen || (onMascot && !pressing && !this.bubbleMuted)) && this.swapStart === 0 ? 1 : 0;
+    let cq = m.curious + (wantCurious - m.curious) * 0.2;
+    if (Math.abs(cq - wantCurious) < 0.01) cq = wantCurious;
+    if (cq !== m.curious) { m.curious = cq; this.dirty = true; }
+    if (cq > 0) {
+      target.lean += 0.9 * cq;
+      if (cq > 0.5 && !asleep) target.face = 2;
+    }
+    if (behind !== m.behind) { m.behind = behind; this.dirty = true; }
+    // 被拖着走：量一下窗口这一刻的速度（只认右上角的移动），喂给「站不稳」的弹簧
+    {
+      const corner = { x: c.right, y: -c.top };          // y 改成往上为正，和 Mac 版一致
+      const dtv = Math.min(Math.max(now - this.lastOriginAt, 1 / 120), 0.1);
+      const moved = this.lastOriginAt > 0 && pressing && this.lastOrigin && !this.anim;
+      const vx = moved ? (corner.x - this.lastOrigin.x) / dtv : 0, vy = moved ? (corner.y - this.lastOrigin.y) / dtv : 0;
+      this.dragVX += (vx - this.dragVX) * 0.35; this.dragVY += (vy - this.dragVY) * 0.35;
+      if (Math.abs(vx) + Math.abs(vy) > 12) this.lastMovedAt = now;
+      this.lastOrigin = corner; this.lastOriginAt = now;
+      this.wobble.step(this.dragVX, this.dragVY, pressing && now - this.lastMovedAt < 0.35, dtv);
+    }
+    // 喝咖啡：只在它真的在跳的时候（没被看着、没在换花球、没走开）
+    const cheering = !resting && this.swapStart === 0 && this.awayState === 0;
+    if (this.teaStart === 0 && cheering) {
+      const loops = Math.floor(Math.max(0, now - this.cheerStart) / cheerRoutineLength);
+      if (loops < this.teaLoopBase) this.teaLoopBase = loops;
+      if (loops - this.teaLoopBase >= teaEveryLoops && now - this.lastActEnd > this.actGap) {
+        this.teaStart = now; this.teaFrom = new Pose(m.pose); this.teaInRest = false; this.teaRestarted = false;
+      }
+    }
+    // 休息模式下的咖啡：刚进入休息时先喝一杯再睡；睡着之后每隔一阵醒来喝一杯
+    if (this.modeKnown && this.modeCheer !== this.lastModeCheer && !this.modeCheer) {
+      if (this.coffeeDecided) this.coffeeDecided = false; else this.restCoffeeAt = now + 0.25;
+    }
+    this.coffeeDecided = false;
+    this.lastModeCheer = this.modeCheer; this.modeKnown = true;
+    if (this.teaStart === 0 && this.resting0 && this.swapStart === 0 && this.awayState === 0) {
+      if (this.restCoffeeAt === 0) this.restCoffeeAt = now + 50 + Math.random() * 35;
+      if (now >= this.restCoffeeAt) {
+        if (now - this.lastActEnd < this.actGap) this.restCoffeeAt = now + 12 + Math.random() * 13;
+        else { this.teaStart = now; this.teaFrom = new Pose(m.pose); this.teaInRest = true; this.teaRestarted = false; this.restCoffeeAt = 0; }
+      }
+    } else if (this.restCoffeeAt > 0 && now >= this.restCoffeeAt && (this.swapStart > 0 || this.awayState !== 0)) {
+      this.restCoffeeAt = now + 12 + Math.random() * 13;
+    }
+    if (this.teaStart > 0) {
+      const tf = teaFrame(now - this.teaStart, this.teaFrom);
+      if (!this.teaInRest && this.resting0) { this.teaInRest = true; this.restCoffeeAt = 0; }
+      if (this.swapPending) {
+        // 喝到一半要换花球：等这一口放下，直接跳到「把杯子收到身后」那一段；手到了身后，就地开始换花球
+        const tt = now - this.teaStart, putAway = teaSeconds - 1.5;
+        if (tt < putAway && tf.sip < 0.05 && tf.thumb < 0.05) this.teaStart = now - putAway;
+        else if (tt >= teaSeconds - 1.0) {
+          this.swapPending = false;
+          this.teaStart = 0; this.teaLoopBase = 0; this.teaRestarted = false;
+          m.cup = false; m.sip = 0; m.thumb = 0; m.heldLeft = true;
+          this.swapStart = now - swapIn * swapSeconds; this.swapFrom = new Pose(); this.swapRestarted = false;
+          this.lastActEnd = now;
+          this.dirty = true;
+        }
+      }
+      if (tf.done || this.swapStart > 0 || this.awayState !== 0 || (this.teaInRest && !this.resting0)) {
+        const finished = tf.done, handed = this.teaRestarted;
+        if (finished) this.lastActEnd = now;
+        this.teaStart = 0; this.teaLoopBase = 0; this.teaRestarted = false;
+        m.cup = false; m.sip = 0; m.heldLeft = true; m.thumb = 0;
+        if (!handed && (finished || !this.resting0)) { this.cheerBlendFrom = new Pose(m.pose); this.cheerBlendStart = now; }
+        if (this.resting0) { if (finished) this.lastNearAt = now - 4.5; }
+        else if (!handed) this.cheerStart = now;
+        this.dirty = true;
+      } else {
+        if (tf.live > 0 && !this.teaRestarted) {
+          this.teaRestarted = true; this.cheerBlendFrom = null;
+          if (!resting) { this.cheerStart = now - cheerRejoinAt; target = cheerPose(Math.max(0, now - this.cheerStart)); }
+        }
+        target = tf.live > 0 ? tf.pose.mix(target, tf.live) : tf.pose;
+        behind = tf.behind;
+        const heldL = !tf.cup;
+        if (tf.cup) { m.steam = ((now - this.teaStart) / 2.4) % 1; this.dirty = true; }
+        if (tf.cup !== m.cup || tf.sip !== m.sip || heldL !== m.heldLeft || tf.thumb !== m.thumb) { m.cup = tf.cup; m.sip = tf.sip; m.heldLeft = heldL; m.thumb = tf.thumb; this.dirty = true; }
+        if (behind !== m.behind) { m.behind = behind; this.dirty = true; }
+      }
+    }
+    // 站不稳的反应叠在当前姿势上
+    const fr = this.swapStart > 0 ? 0 : this.wobble.apply(target);
+    if (Math.abs(fr - m.frown) > 0.004) { m.frown = fr; this.dirty = true; }
+    // 「隐藏」的过场和它不在时的样子：整个接管姿势
+    let av = newAway(), avOn = false;
+    if (this.awayState === 1) {
+      const t = now - this.awayStart;
+      av = leaveFrame(t, this.awayFrom); avOn = true;
+      if (t >= leaveSeconds) this.awayState = 2;
+    }
+    if (this.awayState === 2) {
+      av = newAway(); av.fade = 0; av.held = false; av.loose = { ...loosePomSpot }; avOn = true;
+      if (onMascotArea && this.inRect(mp, m.loosePomRect(this.mascotSide))) av.rot = 0.22 * Math.sin(now * 9);      // 鼠标指着花球时它轻轻晃，表示可以点
+    } else if (this.awayState === 3) {
+      const t = now - this.awayStart;
+      av = returnFrame(t); avOn = true;
+      if (av.held && !this.returnRestarted) {
+        this.returnRestarted = true; this.cheerBlendFrom = null;
+        if (!resting) { this.cheerStart = now - cheerRejoinAt; target = cheerPose(Math.max(0, now - this.cheerStart)); }
+      }
+      if (t >= returnSeconds) {
+        this.awayState = 0; avOn = false; this.returnRestarted = false; this.lastActEnd = now;
+        m.offsetX = 0; m.fade = 1; m.heldLeft = true; m.loosePom = null; m.isAway = false;
+        this.dirty = true;
+      }
+    }
+    if (avOn) {
+      if (this.awayState !== 2) target = av.live > 0 ? av.pose.mix(target, av.live) : av.pose;
+      m.offsetX = av.x; m.fade = av.fade; m.heldLeft = av.held; m.loosePom = av.loose; m.loosePomRot = av.rot;
+      m.isAway = this.awayState === 2;
+      if (this.awayState !== 2) m.gaze = { x: av.gazeX, y: av.gazeY };
+      this.dirty = true;
+    }
+    target.blink = sleepyBlink || ((!resting || near) && now % 2.9 < 0.13);       // 每隔不到三秒眨一下眼
+    if (this.awayState === 2) {
+      // 它不在：人不画，姿势不用更新
+    } else if (!samePose(target, m.pose)) { m.setPose(target); this.dirty = true; }
+    else if (m.stepIdle()) this.dirty = true;
   },
 
   // ───────── 动作 ─────────
 
   toggleMini() {
+    if (this.bubbleOpen) this.bubbleOpen = false;
+    this.bubbleMuted = true;                 // 点它收起、展开之后，鼠标离开前不再冒气泡
     this.mini = !this.mini;
     Host.invoke('store_set', { key: 'mini', value: this.mini });
+    this.folding = this.mini && this.cheerStyle && this.shown;      // 收起时播一小段：面板缩成脚下的那块板
+    this.foldE = 0;
     this.board.dropdown = null;
     this.board.hover(null);
     this.render();
+    this.updateCheer();
     if (!this.mini) this.refresh();
   },
 
   selectTab(i) {
     const ids = this.tabIDs;
     if (i >= ids.length) return;
+    // 花球跟随市场时，换到涨色不同的市场才背手换一副
+    const goGreen = this.greenUpFor(ids[i]), now = performance.now() / 1000;
+    this.coffeeDecided = true;
+    if (this.tab !== ids[i] && goGreen !== this.mascot.greenUp && this.cfg.color && this.cfg.pomColor === 'auto' && this.cheerRunning && !this.mini) {
+      const x = (now - this.swapStart) / swapSeconds;
+      if (this.teaStart > 0) this.swapPending = true;
+      else if (this.swapStart === 0) this.swapStart = now;
+      else if (x > swapIn && x < swapOut) { this.swapStart = now - swapIn * swapSeconds; this.swapRestarted = false; }
+      else if (x >= swapOut && x < 1) {
+        this.swapStart = now - swapIn * (1 - (x - swapOut) / (1 - swapOut)) * swapSeconds;
+        this.swapFrom = new Pose(this.mascot.pose);
+        this.swapRestarted = false;
+      }
+    }
     this.tab = ids[i];
     Host.invoke('store_set', { key: 'tab', value: this.tab });
+    this.refreshMode();
     this.render();
     this.refresh();
   },
@@ -316,17 +835,31 @@ const App = {
     this.hovering = inside;
     this.applyOpacity();
     this.syncCapture();
-    if (!inside) { this.board.hover(null); this.mascot.pillHot = false; this.dirty = true; }
-    if (inside && Date.now() - this.lastFetchAt > 1000) this.refresh();      // 鼠标一移上来就拉最新的
+    if (!inside) { this.board.hover(null); this.dirty = true; }
+    if (inside && Date.now() - this.lastFetchAt > 1000) this.refresh();
   },
 
-  /** 窗口里的一点属于谁：看板（返回看板里的坐标）、拉拉队，或者都不是 */
+  /** 窗口里的一点属于谁：气泡、拉拉队、看板（返回看板里的坐标），或者都不是 */
   locate(x, y) {
-    const side = this.mascotSide, top = this.stageTop, s = this.uiScale, { w } = this.stage;
-    if (this.mini) return x >= 0 && y >= 0 && x < side && y < side ? { who: 'mascot' } : { who: null };
-    if (y >= top) return { who: 'board', p: { x: x / s, y: (y - top) / s } };
-    if (this.cheerStyle && x >= w - side) return { who: 'mascot' };
+    const side = this.mascotSide, top = this.stageTop, s = this.uiScale, W = this.win.w;
+    if (this.bubbleOpen && this.bubble.contains(x, y)) return { who: 'bubble' };
+    if (this.mascotVisible && x >= W - side && y >= 0 && y < (this.mini ? side : top) && x < W) return { who: 'mascot' };
+    if (this.mini || this.folding) return { who: null };
+    const bx = W - this.cur.w;
+    if (y >= top && x >= bx) return { who: 'board', p: { x: (x - bx) / s, y: (y - top) / s } };
     return { who: null };
+  },
+  boardPoint(x, y) { return { x: (x - (this.win.w - this.cur.w)) / this.uiScale, y: (y - this.stageTop) / this.uiScale }; },
+
+  /** 在拉拉队那一块上松开（没拖动）：它不在时点花球叫它回来；不然展开 / 收起看板 */
+  tapMascot(x, y) {
+    const m = this.mascot, mr = this.mascotRect, p = { x: x - mr.x, y: y - mr.y };
+    if (m.isAway || this.awayState === 2) {
+      if (this.inRect(p, m.loosePomRect(this.mascotSide))) this.startReturning();
+      else if (!m.onBoard && this.inRect(p, m.pillRect(this.mascotSide), 3)) this.toggleMini();
+      return;
+    }
+    this.toggleMini();
   },
 
   wire() {
@@ -343,7 +876,6 @@ const App = {
       const list = this.shownList;
       if (from >= list.length || to >= list.length) return;
       const moving = list[from], target = list[to];
-      // 只在当前这一页里换位置：在整份列表里把它挪到目标那只的前面或后面
       this.edit((all) => {
         const i = all.indexOf(moving); if (i >= 0) all.splice(i, 1);
         const ti = all.indexOf(target);
@@ -354,14 +886,14 @@ const App = {
       const ids = [...this.tabIDs];
       if (from >= ids.length || to >= ids.length || from === to) return;
       ids.splice(to, 0, ids.splice(from, 1)[0]);
-      const order = [...ids, ...this.cfg.tabOrder.filter((x) => !ids.includes(x))];      // 现在没有股票的市场排在后面
+      const order = [...ids, ...this.cfg.tabOrder.filter((x) => !ids.includes(x))];
       if (!(await this.mutateConfigObject((o) => { o.tabOrder = order; }))) this.flash(T('配置文件有误，没保存', 'Config file error. Not saved'));
     };
+    const removeAll = (all, pred) => { for (let k = all.length - 1; k >= 0; k--) if (pred(all[k])) all.splice(k, 1); };
     b.onContextMenu = (row, p) => {
       const list = this.shownList;
       if (row == null || row >= list.length) return;          // 空白处右键：Mac 版是打开设置，下一版加上
-      const raw = list[row];
-      const q = this.quotes[apiSymbol(raw)];
+      const raw = list[row], q = this.quotes[apiSymbol(raw)];
       const name = this.cfg.aliases[raw] || (q ? this.displayName(q, apiSymbol(raw)) : raw);
       const opts = [T('移除', 'Remove')];
       if (row > 0) opts.push(T('移到最前', 'Move to top'));
@@ -370,9 +902,9 @@ const App = {
         options: opts, current: -1, anchor: { x: p.x, y: p.y + 2 },
         pick: async (i) => {
           if (i === 0) {
-            if (await this.mutateStocks((all) => { for (let k = all.length - 1; k >= 0; k--) if (all[k] === raw) all.splice(k, 1); })) this.flash(T(`已移除「${name}」`, `Removed ${name}`));
+            if (await this.mutateStocks((all) => removeAll(all, (s) => s === raw))) this.flash(T(`已移除「${name}」`, `Removed ${name}`));
             else this.flash(T('配置文件有误，没保存', 'Config file error. Not saved'));
-          } else this.edit((all) => { for (let k = all.length - 1; k >= 0; k--) if (all[k] === raw) all.splice(k, 1); all.unshift(raw); });
+          } else this.edit((all) => { removeAll(all, (s) => s === raw); all.unshift(raw); });
         },
       };
       this.dirty = true;
@@ -386,13 +918,13 @@ const App = {
       b.dropSel = -1;
       b.dropdown = {
         options: [T(`移除${name}`, `Remove ${name}`)], current: -1, anchor,
-        pick: () => setTimeout(() => {       // 这一页的股票会一起移除，所以再确认一次
+        pick: () => setTimeout(() => {
           b.dropSel = -1;
           b.dropdown = {
             options: [T(`确认移除 ${n} 只`, `Remove ${n} stocks`), T('取消', 'Cancel')], current: -1, anchor,
             pick: async (k) => {
               if (k !== 0) return;
-              if (await this.mutateStocks((all) => { for (let j = all.length - 1; j >= 0; j--) if (tabOf(all[j]) === id) all.splice(j, 1); })) this.flash(T(`已移除${name}`, `Removed ${name}`));
+              if (await this.mutateStocks((all) => removeAll(all, (s) => tabOf(s) === id))) this.flash(T(`已移除${name}`, `Removed ${name}`));
               else this.flash(T('配置文件有误，没保存', 'Config file error. Not saved'));
             },
           };
@@ -404,69 +936,98 @@ const App = {
 
     // 鼠标
     const pos = (e) => { const r = c.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
+    const browserCursor = (e, down) => {        // 用浏览器打开时：页面自己的鼠标就是唯一的鼠标
+      if (Host.real) return;
+      const { x, y } = pos(e);
+      this.cursor = { ...this.cursor, x, y, down };
+    };
+    document.addEventListener('pointermove', (e) => browserCursor(e, (e.buttons & 1) === 1));
     c.addEventListener('pointerdown', (e) => {
       if (e.button !== 0) return;
+      browserCursor(e, true);
       c.setPointerCapture(e.pointerId);
       const { x, y } = pos(e), at = this.locate(x, y);
       if (at.who === 'board') b.mouseDown(at.p);
       else if (at.who === 'mascot') this.press = { x, y, moved: false };
+      else if (at.who === 'bubble') { this.bubblePress = this.bubble.rowAt(x, y); this.bubble.pressed = this.bubblePress; this.dirty = true; }
     });
     c.addEventListener('pointermove', (e) => {
       const { x, y } = pos(e), at = this.locate(x, y);
-      if (!Host.real) this.setHovering(at.who != null || (e.buttons & 1) === 1);
+      if (!Host.real) this.setHovering(this.mouseInside() || (e.buttons & 1) === 1);
       if (this.press) {
         if (!this.press.moved && (Math.abs(x - this.press.x) > 3 || Math.abs(y - this.press.y) > 3)) {
           this.press.moved = true; Host.invoke('start_drag');       // 按住拉拉队拖：挪窗口
         }
         return;
       }
-      if (e.buttons & 1) { const s = this.uiScale; b.mouseDrag({ x: x / s, y: (y - this.stageTop) / s }); return; }
-      b.hover(at.who === 'board' ? at.p : null);
-      if (this.mini) {
-        const r = this.mascot.pillRect(this.mascotSide);
-        const hot = x >= r.x - 3 && x < r.x + r.w + 3 && y >= r.y - 3 && y < r.y + r.h + 3;
-        if (hot !== this.mascot.pillHot) { this.mascot.pillHot = hot; this.dirty = true; }
+      if (this.bubblePress != null) {
+        if (this.bubble.rowAt(x, y) !== this.bubblePress) { this.bubble.pressed = null; this.dirty = true; }
+        return;
       }
+      if (e.buttons & 1) { b.mouseDrag(this.boardPoint(x, y)); return; }
+      b.hover(at.who === 'board' ? at.p : null);
     });
     c.addEventListener('pointerup', (e) => {
       if (e.button !== 0) return;
+      browserCursor(e, false);
       const { x, y } = pos(e);
       if (this.press) {
         const tap = !this.press.moved;
         this.press = null;
-        if (tap && this.locate(x, y).who === 'mascot') this.toggleMini();     // 点拉拉队（或它脚下的板）：展开 / 收起看板
+        if (tap && this.locate(x, y).who === 'mascot') this.tapMascot(x, y);
         return;
       }
-      const s = this.uiScale;
-      b.mouseUp({ x: x / s, y: (y - this.stageTop) / s });
+      if (this.bubblePress != null) {
+        const k = this.bubblePress; this.bubblePress = null;
+        if (this.bubble.pressed === k && this.bubble.rowAt(x, y) === k) {
+          setTimeout(() => { this.bubble.pressed = null; this.dirty = true; this.pickBubble(k); }, 90);      // 按下的样子多留一瞬，看得出点中了
+        } else { this.bubble.pressed = null; this.dirty = true; }
+        return;
+      }
+      b.mouseUp(this.boardPoint(x, y));
     });
-    c.addEventListener('pointercancel', () => { this.press = null; b.downAt = null; b.dragFrom = null; b.dragTo = null; b.tabDragFrom = null; b.tabDragTo = null; b.dragging = false; this.dirty = true; });
+    c.addEventListener('pointercancel', () => {
+      this.press = null; this.bubblePress = null; this.bubble.pressed = null;
+      b.downAt = null; b.dragFrom = null; b.dragTo = null; b.tabDragFrom = null; b.tabDragTo = null; b.dragging = false; this.dirty = true;
+    });
     c.addEventListener('contextmenu', (e) => {
       e.preventDefault();
       const { x, y } = pos(e), at = this.locate(x, y);
       if (at.who === 'board') b.rightClick(at.p);
     });
     c.addEventListener('wheel', (e) => {
-      const at = this.locate(...Object.values(pos(e)));
+      const { x, y } = pos(e), at = this.locate(x, y);
       if (at.who !== 'board') return;
       const dy = e.deltaMode === 1 ? e.deltaY * b.layout().rowH : e.deltaY;
       if (b.wheel(dy / this.uiScale)) e.preventDefault();
     }, { passive: false });
-    c.addEventListener('pointerleave', () => { if (!Host.real) this.setHovering(false); });
+    document.addEventListener('pointerleave', () => { if (!Host.real) { this.cursor = { ...this.cursor, x: -9999, y: -9999, down: false }; this.setHovering(false); } });
     window.addEventListener('contextmenu', (e) => e.preventDefault());
 
     // 外壳发来的事
-    Host.listen('pointer', (inside) => this.setHovering(inside));
+    Host.listen('cursor', (p) => {
+      this.cursor = p;
+      this.setHovering(this.mouseInside() || (p.down && this.hovering));
+    });
+    Host.listen('pointer', (inside) => { if (!inside) this.board.hover(null); this.dirty = true; });
     Host.listen('shown', (shown) => {
       this.shown = shown;
       if (shown) { this.render(); this.refresh(); this.dirty = true; }
+      this.updateCheer();
     });
     Host.listen('toggle-board', (wasShown) => {      // Ctrl+Alt+D：藏着的时候先叫出来；叫出来已经是展开的就够了
       if (!wasShown && !this.mini) return;
       this.toggleMini();
     });
+    Host.listen('bubble-key', (letter) => {          // 气泡开着时按 C / R / H：和点一下一样亮一下再执行
+      if (!this.bubbleOpen) return;
+      const item = { C: 0, R: 1, H: 2 }[letter];
+      if (item == null) return;
+      this.bubble.pressed = item; this.dirty = true;
+      setTimeout(() => { this.bubble.pressed = null; this.dirty = true; this.pickBubble(item); }, 90);
+    });
     const watchDpr = () => {
-      matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`).addEventListener('change', () => { this.lastFrame = null; this.render(); watchDpr(); }, { once: true });
+      matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`).addEventListener('change', () => { this.win = { w: 0, h: 0 }; this.lastFrameKey = ''; this.applyWindow(); watchDpr(); }, { once: true });
     };
     watchDpr();
   },

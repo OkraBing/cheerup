@@ -56,6 +56,19 @@ class Handler(SimpleHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        if u.path.startswith('/dev/page/'):         # 开发用的页面（连环画）
+            name = os.path.basename(u.path)
+            path = os.path.join(HERE, name)
+            if not name.endswith('.html') or not os.path.exists(path):
+                return self.send_error(404)
+            with open(path, 'rb') as f:
+                body = f.read()
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if u.path == '/dev/fixture':                 # 固定的一份行情：和 Mac 版对照截图时用
             with open(os.path.join(HERE, 'fixture.txt'), 'rb') as f:
                 body = f.read()

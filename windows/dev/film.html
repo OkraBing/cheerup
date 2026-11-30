@@ -1,0 +1,60 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>film</title></head>
+<body style="margin:0;background:#888">
+<!-- 开发用：照 Mac 版 ./CheerUp --film 的做法，把拉拉队每一帧画成一张连环画，和 Mac 版的逐帧对照 -->
+<script src="/core.js"></script><script src="/cheer.js"></script><script src="/motion.js"></script><script src="/board.js"></script>
+<script>
+async function film(mode, t0, t1, dt, name, side = 132) {
+  const n = Math.round((t1 - t0) / dt) + 1, cols = Math.min(n, 12), rowsN = Math.ceil(n / cols);
+  const c = document.createElement('canvas'); c.width = cols * side * 2; c.height = rowsN * side * 2;
+  const g = c.getContext('2d'); g.scale(2, 2);
+  const view = new Mascot(); view.cfg = defaultConfig();
+  let w = new Wobble();
+  for (let k = 0; k < n; k++) {
+    const x = (k % cols) * side, y = Math.floor(k / cols) * side;
+    g.fillStyle = Math.floor(k / cols) % 2 === 0 ? gray(0.16) : gray(0.93); g.fillRect(x, y, side, side);
+    view.fixedStep = 1 / 60;
+    if (k > 0 && mode !== 'behind') {
+      let tt = t0 + dt * (k - 1);
+      while (tt < t0 + dt * k - 1e-6) { tt += 1 / 60; view.setPose(cheerPose(Math.min(tt, t0 + dt * k))); }
+    } else view.setPose(cheerPose(t0 + dt * k));
+    if (mode === 'drag') {
+      const t = k * dt, base = Pose.resting(0.8, false);
+      let tt = Math.max(0, t - dt);
+      while (tt < t - 1e-6) { tt += 1 / 60; const dragging = tt < 1.2, vx = tt < 0.6 ? 520 : (tt < 1.2 ? -520 : 0); w.step(vx, 0, dragging, 1 / 60); }
+      view.frown = w.apply(base);
+      for (let i = 0; i < 6; i++) view.setPose(base);
+    }
+    if (mode === 'tea') {
+      const tf = teaFrame(k * dt, new Pose());
+      view.behind = tf.behind; view.cup = tf.cup; view.sip = tf.sip; view.heldLeft = !tf.cup; view.thumb = tf.thumb;
+      view.steam = (k * dt / 2.4) % 1;
+      const shown = tf.live > 0 ? tf.pose.mix(cheerPose(1.15 + Math.max(0, k * dt - (teaSeconds - 0.55))), tf.live) : tf.pose;
+      for (let i = 0; i < 6; i++) view.setPose(shown);
+    }
+    if (mode === 'leave' || mode === 'return') {
+      const t = k * dt, from = Pose.resting(0.8, false);
+      if (k === 0) view.setPose(from);
+      const f = mode === 'return' ? returnFrame(t) : leaveFrame(t, from);
+      view.offsetX = f.x; view.fade = f.fade; view.heldLeft = f.held; view.loosePom = f.loose; view.loosePomRot = f.rot;
+      view.gaze = { x: f.gazeX, y: f.gazeY };
+      const shown = f.live > 0 ? f.pose.mix(cheerPose(1.15 + Math.max(0, t - 0.98)), f.live) : f.pose;
+      for (let i = 0; i < 6; i++) view.setPose(shown);
+    }
+    if (mode === 'curious') {
+      const cc = Math.min(1, k * dt / 0.5), ps = Pose.resting(0.8, false);
+      ps.lean += 0.9 * cc; if (cc > 0.5) ps.face = 2;
+      view.curious = cc; view.facing = true; view.gaze = { x: -0.95 * cc, y: -0.35 * cc };
+      for (let i = 0; i < 12; i++) view.setPose(ps);
+    }
+    if (mode === 'behind') {
+      const st = swapState(Math.min(k * dt / swapSeconds, 1)), ps = Pose.resting(0.8, false);
+      view.behind = st.behind; view.dig = st.dig; view.greenUp = st.found; view.setPose(ps);
+      view.gaze = { x: 0, y: st.behind * (st.found ? 0 : 0.35) };
+    }
+    g.save(); g.translate(x, y); view.draw(g, side); g.restore();
+  }
+  await fetch('/dev/shot?name=' + name, { method: 'POST', body: c.toDataURL('image/png') });
+  return [cols, rowsN];
+}
+</script></body></html>
