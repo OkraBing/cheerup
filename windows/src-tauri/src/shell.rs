@@ -7,7 +7,7 @@ mod imp {
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
-    use tauri::{AppHandle, Manager, WebviewWindow};
+    use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
     use windows::Win32::Foundation::{HWND, POINT, RECT};
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -58,6 +58,14 @@ mod imp {
         }
     }
 
+    /// 位置和大小一次改好（分两次改会先跳一下）
+    pub fn set_bounds(win: &WebviewWindow, x: i32, y: i32, w: i32, h: i32) {
+        let Some(hw) = hwnd(win) else { return };
+        unsafe {
+            let _ = SetWindowPos(hw, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+
     fn cursor() -> Option<POINT> {
         let mut p = POINT::default();
         unsafe { GetCursorPos(&mut p).ok()? };
@@ -83,16 +91,18 @@ mod imp {
         Some((c.x - r.left, c.y - r.top))
     }
 
-    /// 一直在后台跑的小循环，做三件事：
-    ///   · 鼠标在「有内容」的矩形里 → 窗口正常接收点击；在外面 → 整窗点穿
-    ///   · 正在拖动 → 让窗口跟着鼠标走，松手时记下位置
+    /// 一直在后台跑的小循环：
+    ///   · 鼠标在「有内容」的矩形里 → 窗口正常接收点击；在外面 → 整窗点穿；进出时告诉网页（网页自己收不到「离开」）
+    ///   · 正在拖动 → 让窗口跟着鼠标走，松手时记下右上角
     ///   · 顺手保证「工具窗口」样式一直在
     pub fn spawn_watcher(app: AppHandle) {
         std::thread::spawn(move || loop {
             let sh = app.state::<Shell>();
             let shown = sh.shown.load(Ordering::SeqCst);
-            let win = crate::main_window(&app);
-            let (Some(win), true) = (win, shown) else {
+            let (Some(win), true) = (crate::main_window(&app), shown) else {
+                if sh.inside.swap(false, Ordering::SeqCst) {
+                    let _ = app.emit("pointer", false);
+                }
                 std::thread::sleep(Duration::from_millis(200));
                 continue;
             };
@@ -113,19 +123,25 @@ mod imp {
                 } else {
                     *sh.drag.lock().unwrap() = None;
                     if let Some(r) = window_rect(h) {
-                        crate::save_position(&app, r.left, r.top);
+                        crate::drag_finished(&app, r.right, r.top);
                     }
-                    crate::notify(&app);
                 }
                 std::thread::sleep(Duration::from_millis(8));
                 continue;
             }
 
+            let mut inside = false;
             if let (Some(c), Some(r)) = (cursor(), window_rect(h)) {
                 let scale = win.scale_factor().unwrap_or(1.0);
                 let (x, y) = ((c.x - r.left) as f64 / scale, (c.y - r.top) as f64 / scale);
-                let inside = sh.rects.lock().unwrap().iter().any(|q| x >= q[0] && x < q[0] + q[2] && y >= q[1] && y < q[1] + q[3]);
-                apply_ex_style(h, !inside);
+                inside = sh.rects.lock().unwrap().iter().any(|q| x >= q[0] && x < q[0] + q[2] && y >= q[1] && y < q[1] + q[3]);
+                // 按着键的时候不切换：按住一行拖出了有内容的地方，松手前还要能收到松开
+                if !primary_down() {
+                    apply_ex_style(h, !inside);
+                }
+            }
+            if sh.inside.swap(inside, Ordering::SeqCst) != inside {
+                let _ = app.emit("pointer", inside);
             }
             std::thread::sleep(Duration::from_millis(30));
         });
@@ -134,11 +150,15 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
-    use tauri::{AppHandle, WebviewWindow};
+    use tauri::{AppHandle, PhysicalPosition, PhysicalSize, WebviewWindow};
 
     pub fn prepare(_win: &WebviewWindow) {}
     pub fn show_window(win: &WebviewWindow, show: bool) {
         let _ = if show { win.show() } else { win.hide() };
+    }
+    pub fn set_bounds(win: &WebviewWindow, x: i32, y: i32, w: i32, h: i32) {
+        let _ = win.set_size(PhysicalSize::new(w as u32, h as u32));
+        let _ = win.set_position(PhysicalPosition::new(x, y));
     }
     pub fn cursor_offset(_win: &WebviewWindow) -> Option<(i32, i32)> {
         None
@@ -151,6 +171,9 @@ pub fn prepare(win: &WebviewWindow) {
 }
 pub fn show_window(win: &WebviewWindow, show: bool) {
     imp::show_window(win, show)
+}
+pub fn set_bounds(win: &WebviewWindow, x: i32, y: i32, w: i32, h: i32) {
+    imp::set_bounds(win, x, y, w, h)
 }
 pub fn cursor_offset(win: &WebviewWindow) -> Option<(i32, i32)> {
     imp::cursor_offset(win)

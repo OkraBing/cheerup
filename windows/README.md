@@ -2,14 +2,20 @@
 
 用 [Tauri](https://tauri.app) 做：界面是网页技术画的（`ui/`），外面套一层很薄的壳（`src-tauri/`）。Mac 版在仓库根目录的 `main.swift`，两边互不影响。
 
-现在是**阶段 0**：只验证外壳，没有行情、没有会动的拉拉队。窗口里是一块占位面板和一个不动的小人。测试步骤见 [TESTING.md](TESTING.md)。
+进度：第一批（看板：行情、三个市场、列表、收起展开、右键和拖动整理）已经做完，测试步骤见 [TESTING.md](TESTING.md)。
+接下来是第二批（拉拉队的整套动作）和第三批（详情走势、搜索添加、设置、引导）。
 
 ## 目录
 
 | 位置 | 是什么 |
 |---|---|
-| `ui/` | 页面：`index.html`、`style.css`、`main.js`，没有构建步骤，可以直接用浏览器打开看 |
-| `src-tauri/src/main.rs` | 外壳：托盘、快捷键、开机启动、截图里隐藏、记住位置 |
+| `ui/core.js` | 配置、代码规则、行情解析、市场时段（照 Mac 版搬） |
+| `ui/cheer.js` | 拉拉队的姿势和画法 |
+| `ui/board.js` | 看板（列表页）的画法和鼠标 |
+| `ui/app.js` | 主程序：刷新、换页、收起展开、改配置 |
+| `ui/host.js` | 和外壳说话；用浏览器打开时改走开发服务 |
+| `dev/serve.py` | 开发时在浏览器里看界面：`python3 windows/dev/serve.py`，打开 http://127.0.0.1:5183 |
+| `src-tauri/src/main.rs` | 外壳：取行情、读写配置、窗口大小和位置、托盘、快捷键、开机启动、截图里隐藏 |
 | `src-tauri/src/shell.rs` | 和 Windows 窗口直接打交道的部分：点穿、不进任务栏、拖动 |
 | `src-tauri/tauri.conf.json` | 窗口怎么开：透明、无边框、置顶、不抢焦点 |
 
